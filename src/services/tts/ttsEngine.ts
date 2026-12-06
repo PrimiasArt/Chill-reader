@@ -1,6 +1,7 @@
 import type { TTSSettings, TTSEngineType, Chapter } from '../../types';
 import { getApiBase } from '../apiConfig';
 import { db } from '../db';
+import { supabaseSync } from '../sync/supabaseSync';
 import { pronunciationService } from './pronunciation';
 import { shakeDetector } from './shakeDetector';
 import { ambientAudioService } from './ambientAudio';
@@ -14,6 +15,7 @@ export interface TTSListener {
   onChapterChange?: (chapterNumber: number, chapterTitle: string) => void;
   onChapterComplete?: () => void;
   onTimeRemainingUpdate?: (secondsLeft: number | null) => void;
+  onProgressSaved?: (storyId: string, chapterNumber: number, sentenceIndex: number) => void;
 }
 
 export interface VoiceOption {
@@ -29,6 +31,68 @@ export interface VoiceOption {
 export const CURATED_VOICES: VoiceOption[] = [];
 
 const getTtsApiBase = () => getApiBase();
+
+/**
+ * Format clean display & spoken heading for a chapter:
+ * - Has chapter name: "Chương 15: Đại Chiến Kinh Thành"
+ * - No chapter name / generic / empty: "Chương 15"
+ */
+export function formatChapterHeading(chapterNumber?: number, rawTitle?: string): string {
+  const cleanTitle = (rawTitle || '')
+    .replace(/\s+/g, ' ')
+    .replace(/[:.\-–—]+\s*$/, '')
+    .trim();
+
+  const num = chapterNumber && Number(chapterNumber) > 0 ? Number(chapterNumber) : undefined;
+
+  const prefixRegex = /^(?:(quyển\s+[^:.\-–—]+)\s*[:.\-–—]?\s*)?(?:chương|hồi|phần|tiết|tập|chapter|chap)\s*(\d+)?\s*(?:[:.\-–—]\s*(.*))?$/i;
+  const m = cleanTitle.match(prefixRegex);
+
+  if (m) {
+    const vol = m[1] ? m[1].trim() : '';
+    const parsedNum = m[2] ? parseInt(m[2], 10) : undefined;
+    const effectiveNum = num ?? parsedNum;
+    let subtitle = (m[3] || '').trim();
+    subtitle = subtitle
+      .replace(/^(?:chương|hồi|phần|tiết|tập|chapter|chap)\s*\d*\s*[:.\-–—]?\s*/i, '')
+      .replace(/[:.\-–—]+\s*$/, '')
+      .trim();
+
+    let baseLabel = effectiveNum ? `Chương ${effectiveNum}` : 'Chương mới';
+    if (vol) {
+      if (parsedNum && effectiveNum && parsedNum !== effectiveNum) {
+        baseLabel = `Chương ${effectiveNum}, ${vol} Chương ${parsedNum}`;
+      } else {
+        baseLabel = `${vol}, ${baseLabel}`;
+      }
+    }
+
+    return subtitle ? `${baseLabel}: ${subtitle}` : baseLabel;
+  }
+
+  const lower = cleanTitle.toLowerCase();
+  const isGeneric =
+    !cleanTitle ||
+    lower === 'chương truyện' ||
+    lower === 'chương mới' ||
+    lower === 'không tiêu đề' ||
+    lower === 'untitled';
+
+  if (isGeneric) {
+    return num ? `Chương ${num}` : '';
+  }
+
+  return num ? `Chương ${num}: ${cleanTitle}` : cleanTitle;
+}
+
+/**
+ * Format spoken sentence announcement at start of every chapter
+ */
+export function formatChapterAnnouncement(chapterNumber?: number, rawTitle?: string): string {
+  const heading = formatChapterHeading(chapterNumber, rawTitle);
+  if (!heading) return '';
+  return /[.!?…]$/.test(heading) ? heading : `${heading}.`;
+}
 
 export function detectVoiceGender(voiceName: string, voiceURI?: string): 'male' | 'female' {
   const s = ((voiceName || '') + ' ' + (voiceURI || '')).toLowerCase();
@@ -132,11 +196,18 @@ class TTSEngine {
       // Initialize custom pronunciation dictionary
       pronunciationService.init().catch(() => {});
 
-      // Sync native playback index when app regains focus/visibility
+      // Sync native playback index when app regains focus/visibility, and flush progress immediately when hidden/closed
       window.addEventListener('focus', () => this.syncNativePlaybackIndex());
+      window.addEventListener('pagehide', () => {
+        if (this.currentStoryId && this.state !== 'idle') {
+          this.persistCurrentProgress(true);
+        }
+      });
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
           this.syncNativePlaybackIndex();
+        } else if (this.currentStoryId && this.state !== 'idle') {
+          this.persistCurrentProgress(true);
         }
       });
 
@@ -636,9 +707,56 @@ class TTSEngine {
     }
   }
 
+  private lastLocalSaveAt = 0;
+  private lastCloudPushAt = 0;
+
+  /**
+   * Save listening position (chapter + exact sentence index) to IndexedDB and sync to Cloud
+   */
+  public persistCurrentProgress(immediate: boolean = false) {
+    if (!this.currentStoryId || !this.currentChapterNumber) return;
+    const now = Date.now();
+    if (!immediate && now - this.lastLocalSaveAt < 2500) {
+      return;
+    }
+    this.lastLocalSaveAt = now;
+
+    const storyId = this.currentStoryId;
+    const chNum = Number(this.currentChapterNumber);
+    const sentIdx = Math.max(0, Number(this.currentSentenceIndex) || 0);
+    const shouldPushCloud = immediate || now - this.lastCloudPushAt >= 10000;
+    if (shouldPushCloud) {
+      this.lastCloudPushAt = now;
+    }
+
+    db.stories.get(storyId).then(async (story) => {
+      if (!story) return;
+      const totalCh = Math.max(1, story.totalChapters || chNum);
+      const progressPercent = Math.min(100, Math.round((chNum / totalCh) * 100));
+      const updated = {
+        ...story,
+        currentChapterNumber: chNum,
+        currentProgressPercent: progressPercent,
+        currentSentenceIndex: sentIdx,
+        lastReadAt: now
+      };
+      await db.stories.update(storyId, {
+        currentChapterNumber: chNum,
+        currentProgressPercent: progressPercent,
+        currentSentenceIndex: sentIdx,
+        lastReadAt: now
+      });
+      this.listeners.forEach(l => l.onProgressSaved?.(storyId, chNum, sentIdx));
+      if (shouldPushCloud) {
+        supabaseSync.pushStoryProgress(updated, { keepalive: immediate }).catch(() => {});
+      }
+    }).catch(() => {});
+  }
+
   private notifySentence(index: number, text: string) {
     this.currentSentenceIndex = index;
     this.listeners.forEach(l => l.onSentenceChange?.(index, text));
+    this.persistCurrentProgress(false);
   }
 
   private notifyCountdown(seconds: number | null) {
@@ -707,12 +825,12 @@ class TTSEngine {
 
     this.currentBookTitle = metadata.title;
     this.currentAuthor = metadata.author;
-    this.currentChapterTitle = metadata.chapterTitle;
+    this.currentChapterNumber = metadata.chapterNumber ?? 0;
+    this.currentChapterTitle = formatChapterHeading(this.currentChapterNumber, metadata.chapterTitle) || metadata.chapterTitle;
     this.currentCoverUrl = metadata.coverUrl || '';
     this.currentStoryId = metadata.storyId || '';
-    this.currentChapterNumber = metadata.chapterNumber ?? 0;
 
-    this.sentences = this.splitIntoSentences(content);
+    this.sentences = this.prepareChapterSentences(content, this.currentChapterNumber, metadata.chapterTitle);
     this.currentSentenceIndex = Math.max(0, Math.min(startFromSentenceIndex, Math.max(0, this.sentences.length - 1)));
     this.updateMediaSessionMetadata();
     if (this.currentStoryId && this.currentChapterNumber) {
@@ -805,6 +923,7 @@ class TTSEngine {
   public pause() {
     this.playbackToken++; // Invalidate pending async transitions
     this.lastPauseTimestamp = Date.now();
+    this.persistCurrentProgress(true);
     this.stopBackgroundAudioContext();
     const androidMedia = (window as any).AndroidMedia;
     if (androidMedia && typeof androidMedia.pauseNative === 'function') {
@@ -821,6 +940,7 @@ class TTSEngine {
 
   public stop() {
     this.playbackToken++; // Invalidate pending async transitions
+    this.persistCurrentProgress(true);
     this.playerLoadedSentenceIndex = [-1, -1];
     this.stopBackgroundAudioContext();
 
@@ -1160,7 +1280,7 @@ class TTSEngine {
    */
   public async downloadChaptersBatch(
     storyId: string,
-    chapters: { chapterNumber: number; content: string }[],
+    chapters: { chapterNumber: number; title?: string; content: string }[],
     onProgress?: (progress: {
       chapterIndex: number;
       totalChapters: number;
@@ -1177,7 +1297,7 @@ class TTSEngine {
     for (let cIdx = 0; cIdx < totalChapters; cIdx++) {
       if (signal?.aborted) break;
       const ch = chapters[cIdx];
-      const sentences = this.splitIntoSentences(ch.content);
+      const sentences = this.prepareChapterSentences(ch.content, ch.chapterNumber, ch.title);
       if (sentences.length === 0) continue;
 
       await this.downloadChapterAudio(
@@ -1509,13 +1629,18 @@ class TTSEngine {
       const nextNum = Number(fullChapter.chapterNumber);
       const progressPercent = Math.round((nextNum / chapters.length) * 100);
 
-      // Persist progress to DB
+      // Persist progress to DB & Cloud immediately
+      const now = Date.now();
       await db.stories.update(this.currentStoryId, {
         currentChapterNumber: nextNum,
         currentProgressPercent: progressPercent,
         currentSentenceIndex: 0,
-        lastReadAt: Date.now()
+        lastReadAt: now
       });
+      this.listeners.forEach(l => l.onProgressSaved?.(this.currentStoryId, nextNum, 0));
+      db.stories.get(this.currentStoryId).then(st => {
+        if (st) supabaseSync.pushStoryProgress(st, { keepalive: true }).catch(() => {});
+      }).catch(() => {});
 
       // Load chapter with keepPlaying = true
       this.loadChapter(
@@ -1570,12 +1695,17 @@ class TTSEngine {
       const prevNum = Number(fullChapter.chapterNumber);
       const progressPercent = Math.round((prevNum / chapters.length) * 100);
 
+      const now = Date.now();
       await db.stories.update(this.currentStoryId, {
         currentChapterNumber: prevNum,
         currentProgressPercent: progressPercent,
         currentSentenceIndex: 0,
-        lastReadAt: Date.now()
+        lastReadAt: now
       });
+      this.listeners.forEach(l => l.onProgressSaved?.(this.currentStoryId, prevNum, 0));
+      db.stories.get(this.currentStoryId).then(st => {
+        if (st) supabaseSync.pushStoryProgress(st, { keepalive: true }).catch(() => {});
+      }).catch(() => {});
 
       this.loadChapter(
         fullChapter.content,
@@ -1612,6 +1742,9 @@ class TTSEngine {
   public onNativeStateChange(state: TTSState) {
     if (this.state !== state) {
       this.state = state;
+      if (state === 'paused' || state === 'idle') {
+        this.persistCurrentProgress(true);
+      }
       this.listeners.forEach(l => l.onStateChange?.(state));
       this.updateMediaSessionPlaybackState();
     }
@@ -1723,6 +1856,58 @@ class TTSEngine {
       this.synth.resume();
     }
     this.synth.speak(utterance);
+  }
+
+  /**
+   * Build chapter sentences with spoken chapter number + chapter title announcement at index 0,
+   * automatically stripping any duplicate leading chapter header line from the body text.
+   */
+  public prepareChapterSentences(
+    content: string,
+    chapterNumber?: number,
+    chapterTitle?: string
+  ): string[] {
+    const raw = (content || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    let effectiveTitle = chapterTitle || '';
+    let bodyText = raw;
+
+    if (raw) {
+      const lines = raw.split('\n');
+      let firstNonEmptyIdx = -1;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].trim()) {
+          firstNonEmptyIdx = i;
+          break;
+        }
+      }
+
+      if (firstNonEmptyIdx >= 0) {
+        const firstLine = lines[firstNonEmptyIdx].trim();
+        const isStandaloneChapterHeader =
+          firstLine.length <= 100 &&
+          /^(?:quyển\s+[^\n:]{1,25}\s*[:.\-–—]?\s*)?(?:chương|hồi|phần|tiết|tập|chapter|chap)\s*(?:\d+|thứ\s+[^\s:]+)(?:\s*$|[:.\-–—\s])/i.test(firstLine);
+
+        const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\u00C0-\u1EF9]/gi, '');
+        const normFirst = norm(firstLine);
+        const normTitle = norm(effectiveTitle);
+        const isExactDuplicateTitle = normTitle.length >= 3 && normFirst === normTitle;
+
+        if (isStandaloneChapterHeader || isExactDuplicateTitle) {
+          if (firstLine.length > effectiveTitle.trim().length) {
+            effectiveTitle = firstLine;
+          }
+          bodyText = lines.slice(firstNonEmptyIdx + 1).join('\n').trim();
+        }
+      }
+    }
+
+    const announcement = formatChapterAnnouncement(chapterNumber, effectiveTitle);
+    const bodySentences = bodyText ? this.splitIntoSentences(bodyText) : [];
+
+    if (announcement) {
+      return [announcement, ...bodySentences];
+    }
+    return bodySentences;
   }
 
   /**

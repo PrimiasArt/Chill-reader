@@ -81,18 +81,18 @@ export const OfflineAudioModal: React.FC<OfflineAudioModalProps> = ({
 
     try {
       // 1. Gather target chapters from currentChapterNumber onward
-      const targetChapters: { chapterNumber: number; content: string }[] = [];
+      const targetChapters: { chapterNumber: number; title?: string; content: string }[] = [];
       const endChapterNumber = Math.min(chapters.length, currentChapterNumber + downloadCount - 1);
 
       for (let chNum = currentChapterNumber; chNum <= endChapterNumber; chNum++) {
         // Find existing or fetch content from db
         const chMeta = chapters.find(c => c.chapterNumber === chNum);
         if (chMeta && chMeta.content) {
-          targetChapters.push({ chapterNumber: chNum, content: chMeta.content });
+          targetChapters.push({ chapterNumber: chNum, title: chMeta.title, content: chMeta.content });
         } else {
           const fullCh = await db.getChapter(story.id, chNum);
           if (fullCh && fullCh.content) {
-            targetChapters.push({ chapterNumber: chNum, content: fullCh.content });
+            targetChapters.push({ chapterNumber: chNum, title: fullCh.title, content: fullCh.content });
           }
         }
       }

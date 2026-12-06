@@ -16,9 +16,10 @@ import {
   Smartphone,
   CloudRain,
   Gauge,
-  Mic
+  Mic,
+  Cloud
 } from 'lucide-react';
-import { ttsEngine, type TTSState, type VoiceOption } from '../services/tts/ttsEngine';
+import { ttsEngine, formatChapterHeading, type TTSState, type VoiceOption } from '../services/tts/ttsEngine';
 import { ambientAudioService, AMBIENT_SOUND_OPTIONS, type AmbientSoundType } from '../services/tts/ambientAudio';
 import type { TTSSettings } from '../types';
 
@@ -44,6 +45,7 @@ interface TTSPlayerBarProps {
   onNextChapter?: () => void;
   hasPreviousChapter?: boolean;
   hasNextChapter?: boolean;
+  onOpenQuickSync?: () => void;
 }
 
 export const TTSPlayerBar: React.FC<TTSPlayerBarProps> = ({
@@ -67,7 +69,8 @@ export const TTSPlayerBar: React.FC<TTSPlayerBarProps> = ({
   onPreviousChapter,
   onNextChapter,
   hasPreviousChapter,
-  hasNextChapter
+  hasNextChapter,
+  onOpenQuickSync
 }) => {
   const [ambientType, setAmbientType] = useState<AmbientSoundType>(ambientAudioService.getType());
   const [ambientVolume, setAmbientVolume] = useState<number>(ambientAudioService.getVolume());
@@ -163,7 +166,7 @@ export const TTSPlayerBar: React.FC<TTSPlayerBarProps> = ({
 
               <div className="min-w-0 flex-1">
                 <h4 className="text-xs font-bold text-zinc-100 truncate group-hover:text-amber-300 transition-colors">
-                  {chapterTitle}
+                  {formatChapterHeading(chapterNumber, chapterTitle) || chapterTitle}
                 </h4>
                 <div className="flex items-center gap-2 text-[11px] text-zinc-400 mt-0.5 truncate">
                   <span className="truncate">{bookTitle}</span>
@@ -273,7 +276,9 @@ export const TTSPlayerBar: React.FC<TTSPlayerBarProps> = ({
                   <Volume2 className="w-10 h-10 text-amber-400" />
                 )}
               </div>
-              <h3 className="font-bold text-sm sm:text-base text-zinc-100 line-clamp-1">{chapterTitle}</h3>
+              <h3 className="font-bold text-sm sm:text-base text-zinc-100 line-clamp-1">
+                {formatChapterHeading(chapterNumber, chapterTitle) || chapterTitle}
+              </h3>
               <p className="text-xs text-zinc-400 line-clamp-1 mt-0.5">{bookTitle}{author ? ` • ${author}` : ''}</p>
             </div>
 
@@ -600,9 +605,22 @@ export const TTSPlayerBar: React.FC<TTSPlayerBarProps> = ({
               </div>
             )}
 
-            {/* 1-Click Offline Audio Download Button */}
-            {storyId && (
-              <div className="w-full pt-1">
+            {/* 1-Click Offline Audio Download & Cross-Device Sync Buttons */}
+            <div className="w-full pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {onOpenQuickSync && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    ttsEngine.persistCurrentProgress(true);
+                    onOpenQuickSync();
+                  }}
+                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs text-amber-300 font-semibold transition-all cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Đồng bộ sang Web / ĐT</span>
+                </button>
+              )}
+              {storyId && (
                 <button
                   disabled={isDownloading || totalSentences === 0}
                   onClick={handleDownloadAudio}
@@ -620,8 +638,8 @@ export const TTSPlayerBar: React.FC<TTSPlayerBarProps> = ({
                     </>
                   )}
                 </button>
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Safe bottom spacer for Android gesture navigation */}
             <div className="w-full h-6 sm:h-2 shrink-0 pb-[env(safe-area-inset-bottom,0px)]" />

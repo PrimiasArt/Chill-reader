@@ -29,10 +29,11 @@ import {
   Play,
   Pause,
   SkipBack,
-  SkipForward
+  SkipForward,
+  ShieldCheck
 } from 'lucide-react';
 import type { Story, Chapter, ReaderSettings, ReaderTheme, FontFamily, CrawlSearchResult } from '../types';
-import { ttsEngine, type TTSState } from '../services/tts/ttsEngine';
+import { ttsEngine, formatChapterHeading, type TTSState } from '../services/tts/ttsEngine';
 import { supabaseSync } from '../services/sync/supabaseSync';
 import { fetchStoryDetail, batchDownloadChapters, searchStories } from '../services/crawler';
 import { db } from '../services/db';
@@ -46,6 +47,7 @@ import { OfflineAudioModal } from './OfflineAudioModal';
 import { AISummaryModal } from './AISummaryModal';
 import { ReadingStatsModal } from './ReadingStatsModal';
 import { StoryAiCompanionModal } from './StoryAiCompanionModal';
+import { StoryIntegrityModal } from './StoryIntegrityModal';
 import { exportStoryToEpub, exportStoryToTxt } from '../services/export/epubExport';
 
 interface ReaderViewProps {
@@ -97,6 +99,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [showOfflineAudioModal, setShowOfflineAudioModal] = useState(false);
   const [showStatsModal, setShowStatsModal] = useState(false);
   const [showAiCompanion, setShowAiCompanion] = useState(false);
+  const [showIntegrityModal, setShowIntegrityModal] = useState(false);
   const [rulerY, setRulerY] = useState<number | null>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
 
@@ -303,14 +306,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return [];
   }, [isComicChapter, currentChapter]);
 
-  // Split chapter content into clean readable sentences matching ttsEngine
+  // Split chapter content into clean readable sentences matching ttsEngine (index 0 = chapter announcement)
   const sentences = React.useMemo(() => {
     if (!currentChapter || !currentChapter.content) return [];
     if (isComicChapter && comicPages.length > 0) {
       return comicPages.map((_, i) => `Trang ${i + 1}`);
     }
-    return ttsEngine.splitIntoSentences(currentChapter.content);
-  }, [currentChapter, isComicChapter, comicPages]);
+    return ttsEngine.prepareChapterSentences(
+      currentChapter.content,
+      currentChapter.chapterNumber || currentChapterNumber,
+      currentChapter.title
+    );
+  }, [currentChapter, currentChapterNumber, isComicChapter, comicPages]);
 
     // Luxury chapter change with realistic sound effect
   const handleChapterChange = (chapterNumber: number) => {
@@ -380,43 +387,59 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   }, [showTocDrawer, currentChapterNumber]);
 
-  // Handle Check New Chapters
+  // Handle Check Missing & New Chapters cleanly using exact chapter numbers
   const handleCheckNewChapters = async () => {
     if (!story.sourceUrl) {
-      setCheckNewMsg('Truyện này chưa có liên kết nguồn trực tuyến.');
-      setTimeout(() => setCheckNewMsg(null), 3500);
+      setShowIntegrityModal(true);
       return;
     }
     setIsCheckingNewChapters(true);
-    setCheckNewMsg('Đang kiểm tra chương mới...');
+    setCheckNewMsg('Đang đối chiếu tính toàn vẹn & chương mới từ nguồn...');
     try {
       const detail = await fetchStoryDetail(story.sourceUrl);
-      if (detail && detail.chapters && detail.chapters.length > chapters.length) {
-        const newChapters = detail.chapters.slice(chapters.length);
-        setCheckNewMsg(`Tìm thấy ${newChapters.length} chương mới! Đang tải nội dung...`);
+      const validExisting = new Set(
+        chapters.filter(c => c.content && c.content.trim().length > 40).map(c => Number(c.chapterNumber))
+      );
+      const missingChapters = (detail?.chapters || []).filter(rc => !validExisting.has(rc.number));
+
+      if (missingChapters.length > 0) {
+        const batchToFetch = missingChapters.slice(0, 100);
+        setCheckNewMsg(`Phát hiện ${missingChapters.length} chương thiếu/mới! Đang tải ${batchToFetch.length} chương...`);
         const downloadedResults = await batchDownloadChapters(
-          newChapters,
+          batchToFetch,
           (curr, tot) => {
-            setCheckNewMsg(`Đang tải (${curr}/${tot})...`);
+            setCheckNewMsg(`Đang tải bù chương (${curr}/${tot})...`);
           }
         );
-        const chaptersToSave: Chapter[] = downloadedResults
-          .filter(r => r.success && r.content)
-          .map((r, idx) => ({
-            id: `${story.id}_${newChapters[idx].number}`,
-            storyId: story.id,
-            chapterNumber: newChapters[idx].number,
-            title: r.title || newChapters[idx].title,
-            content: r.content,
-            wordCount: r.wordCount,
-            sourceUrl: r.url
-          }));
-        await db.saveStoryChapters(chaptersToSave);
-        await db.stories.update(story.id, { totalChapters: detail.chapters.length });
-        if (onReloadChapters) await onReloadChapters();
-        setCheckNewMsg(`Thành công! Đã thêm ${chaptersToSave.length} chương mới.`);
+        const chaptersToSave: Chapter[] = [];
+        downloadedResults.forEach((r, idx) => {
+          const meta = batchToFetch[idx];
+          if (r.success && r.content && r.content.trim().length > 25) {
+            chaptersToSave.push({
+              id: `${story.id}_ch_${meta.number}`,
+              storyId: story.id,
+              chapterNumber: meta.number,
+              title: r.title || meta.title || `Chương ${meta.number}`,
+              content: r.content,
+              wordCount: r.wordCount,
+              sourceUrl: r.url
+            });
+          }
+        });
+        if (chaptersToSave.length > 0) {
+          await db.saveStoryChapters(chaptersToSave);
+          const updatedTotal = Math.max(story.totalChapters || 0, detail.totalChapters || detail.chapters.length);
+          await db.stories.update(story.id, { totalChapters: updatedTotal });
+          if (supabaseSync.isConnected()) {
+            supabaseSync.pushStoryChapters(story.id, chaptersToSave).catch(() => {});
+          }
+          if (onReloadChapters) await onReloadChapters();
+          setCheckNewMsg(`Thành công! Đã bổ sung ${chaptersToSave.length} chương còn thiếu.`);
+        } else {
+          setCheckNewMsg('Chưa tải được chương mới, hãy mở Kiểm tra toàn vẹn để đổi nguồn chuẩn khác.');
+        }
       } else {
-        setCheckNewMsg('Truyện đã ở chương mới nhất!');
+        setCheckNewMsg('Tuyệt vời! Truyện đã đầy đủ 100% và ở chương mới nhất!');
       }
     } catch (e: any) {
       setCheckNewMsg(`Lỗi kiểm tra: ${e.message || 'Không thể kết nối'}`);
@@ -467,6 +490,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setIsExporting(false);
     }
   };
+
+  // Auto-scroll to resumed sentence position when opening story synced from another device
+  const lastScrolledChapterRef = useRef<string>('');
+  useEffect(() => {
+    const key = `${story.id}_${currentChapterNumber}`;
+    if (lastScrolledChapterRef.current !== key && sentences.length > 1) {
+      lastScrolledChapterRef.current = key;
+      if (activeSentenceIndex > 0 && sentenceRefs.current[activeSentenceIndex]) {
+        setTimeout(() => {
+          sentenceRefs.current[activeSentenceIndex]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 120);
+      }
+    }
+  }, [story.id, currentChapterNumber, sentences.length, activeSentenceIndex]);
 
   // Scroll to active sentence ONLY if it is out of the visible screen viewport
   useEffect(() => {
@@ -685,7 +722,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 {story.title}
               </h2>
               <p className="text-[11px] text-zinc-400 truncate">
-                {currentChapter?.title || `Chương ${currentChapterNumber}`}
+                {formatChapterHeading(currentChapterNumber, currentChapter?.title) || `Chương ${currentChapterNumber}`}
               </p>
             </div>
           </div>
@@ -739,6 +776,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 title="Sổ tay nhân vật & cảnh giới tu tiên"
               >
                 <BookMarked className="w-5 h-5" />
+              </button>
+
+              {/* Story Integrity Check & Missing Chapter Patch */}
+              <button
+                onClick={() => setShowIntegrityModal(true)}
+                className="p-2 rounded-lg hover:bg-zinc-800 text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer"
+                title="Kiểm tra tính toàn vẹn truyện & Vá chương thiếu"
+              >
+                <ShieldCheck className="w-5 h-5" />
               </button>
 
               {/* Check for new chapters if online story */}
@@ -983,10 +1029,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             letterSpacing: `${settings.letterSpacing}px`
           }}
         >
-          {/* Chapter Title Heading */}
-          <div className="mb-10 pb-4 border-b border-current opacity-20 text-center">
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight mb-2">
-              {currentChapter?.title}
+          {/* Chapter Title Heading (Bound to Sentence 0 for Spoken Chapter Announcement) */}
+          <div className="mb-10 pb-4 border-b border-current/20 text-center">
+            <h1
+              ref={(el) => { sentenceRefs.current[0] = el; }}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!isComicChapter && sentences.length > 0) {
+                  handleSentenceClick(0);
+                }
+              }}
+              className={`text-xl sm:text-2xl font-bold tracking-tight mb-2 inline-block px-2 py-0.5 rounded-lg transition-colors cursor-pointer ${
+                !isComicChapter && ttsState !== 'idle' && activeSentenceIndex === 0
+                  ? 'tts-highlight'
+                  : 'hover:bg-amber-500/10'
+              }`}
+            >
+              {formatChapterHeading(currentChapterNumber, currentChapter?.title) || `Chương ${currentChapterNumber}`}
             </h1>
             <p className="text-xs opacity-60">
               {story.title} • {story.author}
@@ -1012,18 +1071,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
-              {sentences.map((sentence, idx) => {
-                const isActive = ttsState !== 'idle' && idx === activeSentenceIndex;
+              {sentences.slice(1).map((sentence, idx) => {
+                const actualIdx = idx + 1;
+                const isActive = ttsState !== 'idle' && actualIdx === activeSentenceIndex;
+                const isSavedBookmark = ttsState === 'idle' && actualIdx > 0 && actualIdx === activeSentenceIndex;
                 return (
                   <span
-                    key={idx}
-                    ref={(el) => { sentenceRefs.current[idx] = el; }}
+                    key={actualIdx}
+                    ref={(el) => { sentenceRefs.current[actualIdx] = el; }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleSentenceClick(idx);
+                      handleSentenceClick(actualIdx);
                     }}
                     className={`inline-block mr-1 rounded px-0.5 transition-colors cursor-pointer hover:bg-amber-500/10 ${
-                      isActive ? 'tts-highlight font-medium' : ''
+                      isActive
+                        ? 'tts-highlight font-medium'
+                        : isSavedBookmark
+                        ? 'underline decoration-amber-500/50 decoration-dotted underline-offset-4'
+                        : ''
                     }`}
                   >
                     {settings.bionicReading ? (
@@ -1757,6 +1822,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         recentChapters={chapters}
       />
 
+      {/* Story Integrity Check & Auto-Repair Modal */}
+      {showIntegrityModal && (
+        <StoryIntegrityModal
+          isOpen={showIntegrityModal}
+          onClose={() => setShowIntegrityModal(false)}
+          story={story}
+          onRepaired={() => {
+            if (onReloadChapters) onReloadChapters();
+          }}
+        />
+      )}
+
       {/* Mobile Tools Drawer / Bottom Sheet */}
       {showMoreToolsModal && (
         <div 
@@ -1880,6 +1957,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <div>
                   <h4 className="text-xs font-semibold text-zinc-100">Thống kê thói quen đọc</h4>
                   <p className="text-[11px] text-zinc-400">Theo dõi chuỗi ngày đọc (Streak) và thời gian đọc</p>
+                </div>
+              </button>
+
+              {/* Story Integrity Check & Patch */}
+              <button
+                onClick={() => {
+                  setShowMoreToolsModal(false);
+                  setShowIntegrityModal(true);
+                }}
+                className="w-full flex items-center gap-3 p-3 rounded-xl hover:bg-zinc-800/80 transition-colors text-left cursor-pointer"
+              >
+                <div className="w-9 h-9 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
+                  <ShieldCheck className="w-4.5 h-4.5" />
+                </div>
+                <div>
+                  <h4 className="text-xs font-semibold text-zinc-100">Kiểm tra toàn vẹn & Vá chương</h4>
+                  <p className="text-[11px] text-zinc-400">Quét chương khuyết ở giữa, chương lỗi & đổi nguồn bù chương</p>
                 </div>
               </button>
 

@@ -1,8 +1,8 @@
 {
-  "versionName": "1.0.52",
-  "versionCode": 152,
-  "buildTime": "2026-10-24T18:00:00.000Z",
+  "versionName": "1.0.53",
+  "versionCode": 153,
+  "buildTime": "2026-12-06T18:55:00.000Z",
   "downloadUrl": "https://github.com/PrimiasArt/Chill-reader/releases/download/android-apk-latest/ChillReader-v1.0.apk",
   "commit": "HEAD",
-  "releaseNotes": "Bản cập nhật v1.0.52:\n• Sửa lỗi mất giao diện khi bấm nghe: Khắc phục triệt để lỗi thứ tự React Hook trong thanh phát âm thanh khiến giao diện bị ẩn.\n• Mặc định phát giọng Nữ chuẩn: Tự động ưu tiên giọng Nữ (Google Tiếng Việt / Hoài My / Linh) trên mọi trình duyệt (Chrome, Edge, Safari...) và thiết bị, thay vì đọc nhầm giọng Nam.\n• Tùy chọn mô hình AI linh hoạt: Cho phép tự do chọn hoặc tự gõ bất kỳ Model Google Gemini mới nào (gemini-2.0-flash, gemini-1.5-pro...), tích hợp nút quét danh sách model khả dụng từ Google theo API Key."
+  "releaseNotes": "Bản cập nhật v1.0.53:\n• Đa nguồn truyện chuẩn (TruyenFull, Truyện Hoàn, Mê Truyện Chữ, WeTruyen): Trích xuất mục lục chuẩn 100% qua API, tự thử lại chương lỗi và hỗ trợ dán link trực tiếp.\n• Chế độ Kiểm Tra Toàn Vẹn & Tự Động Vá Chương: Phát hiện thiếu chương ở giữa, chương rỗng/lỗi, thiếu chương cuối và hỗ trợ đổi nguồn chuẩn khác để vá bù 1 chạm.\n• Tự động đọc số chương & tên chương: Mỗi khi bắt đầu hoặc sang chương mới đều đọc rõ số chương và tên chương (hoặc đọc số chương nếu không có tiêu đề phụ).\n• Đồng bộ tức thì Web ⇄ App Android: Tự lưu chính xác từng chương & câu đang nghe theo thời gian thực, hỗ trợ Firebase URL không cần SQL, Supabase Cloud và mã chuyển tiếp tức thì CRPOS."
 }

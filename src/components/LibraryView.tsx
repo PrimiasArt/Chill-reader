@@ -21,12 +21,14 @@ import {
   X,
   Loader2,
   Bookmark,
-  ArrowUpDown
+  ArrowUpDown,
+  ShieldCheck
 } from 'lucide-react';
 import { supabaseSync } from '../services/sync/supabaseSync';
 import { readingStatsService } from '../services/stats/readingStatsService';
 import { vaultService } from '../services/backup/vaultService';
 import { ReadingStatsModal } from './ReadingStatsModal';
+import { StoryIntegrityModal } from './StoryIntegrityModal';
 import type { Story } from '../types';
 
 interface LibraryViewProps {
@@ -37,6 +39,7 @@ interface LibraryViewProps {
   onOpenImport: () => void;
   onOpenCrawler: () => void;
   onOpenSettings?: () => void;
+  onOpenQuickSync?: () => void;
   onReloadStories?: () => void;
 }
 
@@ -51,6 +54,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenImport,
   onOpenCrawler,
   onOpenSettings,
+  onOpenQuickSync,
   onReloadStories
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -59,6 +63,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [viewMode, setViewMode] = useState<'grid' | 'bookshelf'>('grid');
   const [showStatsModal, setShowStatsModal] = useState(false);
   const [showVaultModal, setShowVaultModal] = useState(false);
+  const [integrityTargetStory, setIntegrityTargetStory] = useState<Story | null>(null);
+  const [showIntegrityModal, setShowIntegrityModal] = useState(false);
   const [streakDays, setStreakDays] = useState(1);
 
   // Vault state
@@ -170,14 +176,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <Flame className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
               <span>{streakDays} ngày</span>
             </button>
-            {onOpenSettings && (
+            {(onOpenQuickSync || onOpenSettings) && (
               <button
-                onClick={onOpenSettings}
-                className="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center gap-1.5 transition-all cursor-pointer font-medium"
-                title="Cài đặt & Đồng bộ Cloud"
+                onClick={onOpenQuickSync || onOpenSettings}
+                className={`text-[11px] px-2.5 py-0.5 rounded-full border flex items-center gap-1.5 transition-all cursor-pointer font-semibold ${
+                  supabaseSync.isConnected()
+                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/35'
+                    : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/35'
+                }`}
+                title="Đồng bộ tức thì vị trí đọc & nghe giữa Web và App Android"
               >
                 <Cloud className="w-3.5 h-3.5" />
-                <span>{supabaseSync.isConnected() ? 'Đã bật Cloud' : 'Ghép nối Cloud'}</span>
+                <span>{supabaseSync.isConnected() ? 'Đã đồng bộ Web ⇄ App' : 'Đồng bộ Web ⇄ App'}</span>
               </button>
             )}
           </h1>
@@ -188,6 +198,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
         {/* Action Buttons */}
         <div className="flex flex-wrap items-center gap-2">
+          {stories.length > 0 && (
+            <button
+              onClick={() => {
+                setIntegrityTargetStory(null);
+                setShowIntegrityModal(true);
+              }}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition-all cursor-pointer shadow-xs"
+              title="Kiểm tra tính toàn vẹn của toàn bộ truyện trong tủ sách (phát hiện thiếu chương giữa & cuối)"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Kiểm tra toàn vẹn</span>
+            </button>
+          )}
           <button
             onClick={() => setShowVaultModal(true)}
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-800/90 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold border border-zinc-700 transition-all cursor-pointer shadow-xs"
@@ -259,6 +282,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   </span>
                   <span className="text-xs text-zinc-400">
                     Chương {continueReadingStory.currentChapterNumber || 1} / {continueReadingStory.totalChapters}
+                    {continueReadingStory.currentSentenceIndex > 0 ? ` • Câu ${continueReadingStory.currentSentenceIndex + 1}` : ''}
                   </span>
                 </div>
 
@@ -587,6 +611,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <span className="flex items-center gap-1">
                       <Clock className="w-3 h-3 text-zinc-500" />
                       Chương {story.currentChapterNumber || 1}/{story.totalChapters}
+                      {story.currentSentenceIndex > 0 ? ` · Câu ${story.currentSentenceIndex + 1}` : ''}
                     </span>
                     <span className="font-mono font-semibold text-amber-400">
                       {Math.round(story.currentProgressPercent || 0)}%
@@ -622,6 +647,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 )}
 
                 <button
+                  onClick={() => {
+                    setIntegrityTargetStory(story);
+                    setShowIntegrityModal(true);
+                  }}
+                  className="p-1.5 rounded-lg border border-zinc-700 hover:bg-emerald-500/20 hover:border-emerald-500/40 text-emerald-400 transition-colors cursor-pointer"
+                  title="Kiểm tra toàn vẹn & vá chương thiếu"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                </button>
+
+                <button
                   onClick={() => onToggleFavorite(story.id)}
                   className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                     story.isFavorite
@@ -655,6 +691,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <ReadingStatsModal
           isOpen={showStatsModal}
           onClose={() => setShowStatsModal(false)}
+        />
+      )}
+
+      {/* Story Integrity Check & Auto-Repair Modal */}
+      {showIntegrityModal && (
+        <StoryIntegrityModal
+          isOpen={showIntegrityModal}
+          onClose={() => setShowIntegrityModal(false)}
+          story={integrityTargetStory}
+          allStories={stories}
+          onRepaired={() => {
+            if (onReloadStories) onReloadStories();
+          }}
         />
       )}
 

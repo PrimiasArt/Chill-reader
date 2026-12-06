@@ -303,9 +303,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setTimeout(() => setCopiedPairingCode(false), 2500);
   };
 
+  const isFirebaseUrl = (u: string) => u.includes('firebaseio.com') || u.includes('firebasedatabase.app');
+
   const handleTestConnection = async () => {
-    if (!cloudConfig.url || !cloudConfig.anonKey) {
-      setTestResult({ success: false, message: 'Vui lòng nhập đầy đủ Supabase URL và Anon Key.' });
+    if (!cloudConfig.url || (!isFirebaseUrl(cloudConfig.url) && !cloudConfig.anonKey)) {
+      setTestResult({ success: false, message: 'Vui lòng nhập đầy đủ URL máy chủ (và Anon Key nếu dùng Supabase).' });
       return;
     }
     setIsTesting(true);
@@ -324,8 +326,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleSaveCloudConfig = async () => {
-    if (!cloudConfig.url || !cloudConfig.anonKey) {
-      alert('Vui lòng nhập Supabase Project URL và Anon Key.');
+    if (!cloudConfig.url || (!isFirebaseUrl(cloudConfig.url) && !cloudConfig.anonKey)) {
+      alert('Vui lòng nhập URL máy chủ (và Anon Key nếu dùng Supabase).');
       return;
     }
     const newCfg = { ...cloudConfig, enabled: true };
@@ -335,8 +337,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleSyncNow = async () => {
-    if (!cloudConfig.url || !cloudConfig.anonKey) {
-      alert('Vui lòng nhập Supabase Project URL và Anon Key trước khi đồng bộ.');
+    if (!cloudConfig.url || (!isFirebaseUrl(cloudConfig.url) && !cloudConfig.anonKey)) {
+      alert('Vui lòng cấu hình Cloud Sync trước khi đồng bộ.');
       return;
     }
 

@@ -2,7 +2,10 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { db } from '../db';
 import type { Story, Chapter } from '../../types';
 
+export type CloudProviderType = 'supabase' | 'firebase';
+
 export interface SupabaseConfig {
+  provider?: CloudProviderType;
   url: string;
   anonKey: string;
   userId: string;
@@ -10,13 +13,50 @@ export interface SupabaseConfig {
   enabled: boolean;
 }
 
+export interface InstantPositionPayload {
+  id: string;
+  title: string;
+  author: string;
+  coverUrl?: string;
+  sourceUrl?: string;
+  totalChapters: number;
+  chapterNumber: number;
+  sentenceIndex: number;
+  ts: number;
+}
+
 export const DEFAULT_SUPABASE_CONFIG: SupabaseConfig = {
+  provider: 'supabase',
   url: '',
   anonKey: '',
   userId: 'default_user',
   autoSync: true,
   enabled: false
 };
+
+/**
+ * Normalize story title for cross-source progress matching
+ * (e.g. Web crawled from TruyenFull and App crawled from WeTruyen still sync reading/listening position!)
+ */
+export function normalizeStoryTitleKey(title: string): string {
+  if (!title) return '';
+  return title
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\([^)]*\)/g, '')
+    .replace(/[^a-z0-9]+/g, '')
+    .trim();
+}
+
+function sanitizeFirebaseKey(key: string): string {
+  return (key || 'default').replace(/[.#$/[\]\s]+/g, '_');
+}
+
+function normalizeFirebaseBaseUrl(rawUrl: string): string {
+  return (rawUrl || '').trim().replace(/\/+$/, '').replace(/\.json$/i, '');
+}
 
 class SupabaseSyncService {
   private client: SupabaseClient | null = null;
@@ -30,15 +70,24 @@ class SupabaseSyncService {
 
   public async init() {
     const savedConfig = await db.getSetting<SupabaseConfig>('supabaseConfig', DEFAULT_SUPABASE_CONFIG);
-    this.config = savedConfig;
-    if (savedConfig.enabled && savedConfig.url && savedConfig.anonKey) {
-      this.setupClient(savedConfig.url, savedConfig.anonKey);
-      
-      // Auto-sync in background on startup if enabled
-      if (savedConfig.autoSync) {
+    this.config = {
+      ...DEFAULT_SUPABASE_CONFIG,
+      ...savedConfig,
+      provider: savedConfig.provider || (savedConfig.url?.includes('firebaseio.com') || savedConfig.url?.includes('firebasedatabase.app') ? 'firebase' : 'supabase')
+    };
+
+    if (this.config.enabled && this.config.url) {
+      if (this.config.provider === 'firebase') {
+        this.client = null;
+      } else if (this.config.anonKey) {
+        this.setupClient(this.config.url, this.config.anonKey);
+      }
+
+      if (this.config.autoSync) {
+        // Trigger immediate background sync on app launch so latest position is ready right away
         setTimeout(() => {
           this.syncAll().catch(e => console.warn('Background initial sync error:', e));
-        }, 1500);
+        }, 300);
       }
     }
 
@@ -52,17 +101,33 @@ class SupabaseSyncService {
     return this.config;
   }
 
+  public getLastSyncTime(): number | null {
+    return this.lastSyncTime;
+  }
+
   public async updateConfig(newConfig: Partial<SupabaseConfig>): Promise<boolean> {
-    this.config = { ...this.config, ...newConfig };
+    const merged: SupabaseConfig = { ...this.config, ...newConfig };
+    if (!merged.provider) {
+      merged.provider =
+        merged.url.includes('firebaseio.com') || merged.url.includes('firebasedatabase.app')
+          ? 'firebase'
+          : 'supabase';
+    }
+    this.config = merged;
     await db.saveSetting('supabaseConfig', this.config);
 
-    if (this.config.enabled && this.config.url && this.config.anonKey) {
-      const ok = this.setupClient(this.config.url, this.config.anonKey);
-      return ok;
-    } else {
-      this.client = null;
-      return true;
+    if (this.config.enabled && this.config.url) {
+      if (this.config.provider === 'firebase') {
+        this.client = null;
+        return true;
+      }
+      if (this.config.anonKey) {
+        return this.setupClient(this.config.url, this.config.anonKey);
+      }
     }
+
+    this.client = null;
+    return true;
   }
 
   private setupClient(url: string, key: string): boolean {
@@ -79,7 +144,11 @@ class SupabaseSyncService {
   }
 
   public isConnected(): boolean {
-    return this.client !== null && this.config.enabled;
+    if (!this.config.enabled || !this.config.url) return false;
+    if (this.config.provider === 'firebase') {
+      return Boolean(this.config.url.trim());
+    }
+    return this.client !== null && Boolean(this.config.anonKey);
   }
 
   public addListener(listener: (isSyncing: boolean, lastSyncTime?: number) => void) {
@@ -92,36 +161,42 @@ class SupabaseSyncService {
   }
 
   /**
-   * Start periodic auto-sync and focus listener
+   * Start periodic auto-sync (every 45s) and instant focus/visibility sync
    */
   public startAutoSyncInterval() {
     if (this.autoSyncTimer) clearInterval(this.autoSyncTimer);
     if (typeof window === 'undefined') return;
 
-    // Periodic silent sync every 3 minutes
     this.autoSyncTimer = setInterval(() => {
       if (this.isConnected() && this.config.autoSync && !this.isSyncing) {
         this.syncAll().catch(err => console.warn('Periodic auto-sync error:', err));
       }
-    }, 3 * 60 * 1000);
+    }, 45 * 1000);
 
-    // Auto-sync when user returns to app/tab
     window.addEventListener('focus', () => {
       if (this.isConnected() && this.config.autoSync && !this.isSyncing) {
         this.syncAll().catch(err => console.warn('Focus auto-sync error:', err));
       }
     });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && this.isConnected() && this.config.autoSync && !this.isSyncing) {
+        this.syncAll().catch(err => console.warn('Visibility auto-sync error:', err));
+      }
+    });
   }
 
   /**
-   * Generate 1-click pairing token (CRSYNC:...)
+   * Generate 1-click pairing token (CRSYNC:...) supporting both Supabase & Firebase
    */
   public generatePairingCode(): string {
-    if (!this.config.url || !this.config.anonKey) return '';
+    if (!this.config.url) return '';
+    if (this.config.provider !== 'firebase' && !this.config.anonKey) return '';
     try {
       const payload = {
+        p: this.config.provider || 'supabase',
         u: this.config.url.trim(),
-        k: this.config.anonKey.trim(),
+        k: (this.config.anonKey || '').trim(),
         i: this.config.userId || 'default_user'
       };
       const jsonStr = JSON.stringify(payload);
@@ -133,49 +208,128 @@ class SupabaseSyncService {
   }
 
   /**
-   * Apply a 1-click pairing code and verify
+   * Generate Instant Handoff Token (CRPOS:...) to jump right to current listening position on another device
+   * even without setting up a cloud database!
+   */
+  public generatePositionCode(story: Story, chapterNumber?: number, sentenceIndex?: number): string {
+    try {
+      const payload: InstantPositionPayload = {
+        id: story.id,
+        title: story.title,
+        author: story.author,
+        coverUrl: story.coverUrl,
+        sourceUrl: story.sourceUrl,
+        totalChapters: story.totalChapters || 1,
+        chapterNumber: chapterNumber ?? story.currentChapterNumber ?? 1,
+        sentenceIndex: sentenceIndex ?? story.currentSentenceIndex ?? 0,
+        ts: Date.now()
+      };
+      const jsonStr = JSON.stringify(payload);
+      return 'CRPOS:' + btoa(unescape(encodeURIComponent(jsonStr)));
+    } catch {
+      return '';
+    }
+  }
+
+  public parsePositionCode(code: string): InstantPositionPayload | null {
+    try {
+      const clean = code.trim().replace(/^CRPOS:/i, '').trim();
+      const decoded = decodeURIComponent(escape(atob(clean)));
+      const parsed = JSON.parse(decoded);
+      if (!parsed || !parsed.title || !parsed.chapterNumber) return null;
+      return parsed as InstantPositionPayload;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Apply a 1-click pairing code (CRSYNC:...) and verify
    */
   public async applyPairingCode(code: string): Promise<{ success: boolean; message: string }> {
     try {
       const clean = code.trim().replace(/^CRSYNC:/i, '').trim();
       const decoded = decodeURIComponent(escape(atob(clean)));
       const parsed = JSON.parse(decoded);
-      if (!parsed.u || !parsed.k) {
-        return { success: false, message: 'Mã ghép nối thiếu thông tin URL hoặc Key.' };
+      const provider: CloudProviderType =
+        parsed.p === 'firebase' ||
+        (parsed.u && (parsed.u.includes('firebaseio.com') || parsed.u.includes('firebasedatabase.app')))
+          ? 'firebase'
+          : 'supabase';
+
+      if (!parsed.u || (provider === 'supabase' && !parsed.k)) {
+        return { success: false, message: 'Mã ghép nối thiếu thông tin máy chủ đồng bộ.' };
       }
 
-      const testRes = await this.testConnection(parsed.u, parsed.k);
+      const testRes = await this.testConnection(parsed.u, parsed.k || '', provider);
       if (!testRes.success) {
         return testRes;
       }
 
       const newCfg: SupabaseConfig = {
+        provider,
         url: parsed.u,
-        anonKey: parsed.k,
+        anonKey: parsed.k || '',
         userId: parsed.i || 'default_user',
         enabled: true,
         autoSync: true
       };
       await this.updateConfig(newCfg);
 
-      // Trigger immediate background sync
-      setTimeout(() => {
-        this.syncAll().catch(e => console.warn('Sync after pairing error:', e));
-      }, 500);
+      try {
+        await this.syncAll();
+      } catch (e) {
+        console.warn('Initial sync after pairing error:', e);
+      }
 
-      return { success: true, message: 'Ghép nối thành công! Tủ sách đang được tự động đồng bộ.' };
-    } catch (err: any) {
+      return { success: true, message: 'Ghép nối thành công! Đã đồng bộ tủ sách và vị trí nghe giữa Web ⇄ App.' };
+    } catch {
       return { success: false, message: 'Mã ghép nối không hợp lệ hoặc bị lỗi ký tự.' };
     }
   }
 
   /**
-   * Test connection to Supabase
+   * Test connection to Supabase or Firebase Realtime DB
    */
-  public async testConnection(url: string, anonKey: string): Promise<{ success: boolean; message: string }> {
+  public async testConnection(
+    url: string,
+    anonKey: string,
+    provider?: CloudProviderType
+  ): Promise<{ success: boolean; message: string }> {
+    const mode =
+      provider ||
+      (url.includes('firebaseio.com') || url.includes('firebasedatabase.app') ? 'firebase' : 'supabase');
+
+    if (mode === 'firebase') {
+      try {
+        const base = normalizeFirebaseBaseUrl(url);
+        if (!base.startsWith('https://')) {
+          return { success: false, message: 'URL Firebase phải bắt đầu bằng https://...' };
+        }
+        const pingUrl = `${base}/chill_reader_ping.json`;
+        const putRes = await fetch(pingUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ok: true, ts: Date.now() }),
+          signal: AbortSignal.timeout(7000)
+        });
+        if (!putRes.ok) {
+          return {
+            success: false,
+            message: `Không thể ghi vào Firebase (HTTP ${putRes.status}). Hãy bật Rules ".read": true, ".write": true trong Realtime Database.`
+          };
+        }
+        return {
+          success: true,
+          message: 'Kết nối Firebase Realtime DB thành công! Tự động đồng bộ không cần tạo bảng SQL.'
+        };
+      } catch (err: any) {
+        return { success: false, message: err?.message || 'Không thể kết nối Firebase Realtime DB.' };
+      }
+    }
+
     try {
       const testClient = createClient(url, anonKey);
-      // 1. Query user_stories table
       const { error: storyError } = await testClient.from('user_stories').select('id').limit(1);
       if (storyError) {
         if (storyError.code === '42P01') {
@@ -187,24 +341,20 @@ class SupabaseSyncService {
         return { success: false, message: `Lỗi Supabase: ${storyError.message}` };
       }
 
-      // 2. Query user_chapters table
       const { error: chError } = await testClient.from('user_chapters').select('id').limit(1);
       if (chError && chError.code === '42P01') {
         return {
           success: true,
-          message: 'Kết nối tốt! Lưu ý: Bảng "user_chapters" chưa được tạo trên Supabase (hãy chạy thêm mã SQL trong hướng dẫn để lưu được nội dung chữ).'
+          message: 'Kết nối tốt! Lưu ý: Bảng "user_chapters" chưa tạo (vẫn đồng bộ tốt tiến độ đọc/nghe; tạo thêm bảng nếu muốn lưu nội dung chương lên mây).'
         };
       }
 
-      return { success: true, message: 'Kết nối Supabase hoàn hảo! Đã sẵn sàng đồng bộ cả tủ sách và nội dung chữ.' };
+      return { success: true, message: 'Kết nối Supabase hoàn hảo! Đã sẵn sàng đồng bộ cả tiến độ nghe và nội dung chữ.' };
     } catch (err: any) {
       return { success: false, message: err?.message || 'Không thể kết nối đến Supabase.' };
     }
   }
 
-  /**
-   * Delete story from Supabase and mark as deleted locally
-   */
   public async deleteStory(storyId: string): Promise<void> {
     const deletedIds = await db.getSetting<string[]>('deletedStoryIds', []);
     if (!deletedIds.includes(storyId)) {
@@ -212,7 +362,19 @@ class SupabaseSyncService {
       await db.saveSetting('deletedStoryIds', deletedIds);
     }
 
-    if (this.isConnected() && this.client) {
+    if (!this.isConnected()) return;
+
+    if (this.config.provider === 'firebase') {
+      try {
+        const base = normalizeFirebaseBaseUrl(this.config.url);
+        const uKey = sanitizeFirebaseKey(this.config.userId || 'default_user');
+        const sKey = sanitizeFirebaseKey(storyId);
+        await fetch(`${base}/chill_reader/${uKey}/stories/${sKey}.json`, { method: 'DELETE' });
+      } catch {}
+      return;
+    }
+
+    if (this.client) {
       try {
         await this.client.from('user_stories').delete().eq('id', storyId);
         try {
@@ -224,9 +386,6 @@ class SupabaseSyncService {
     }
   }
 
-  /**
-   * Unmark a story if re-added
-   */
   public async unmarkDeletedStory(storyId: string): Promise<void> {
     const deletedIds = await db.getSetting<string[]>('deletedStoryIds', []);
     if (deletedIds.includes(storyId)) {
@@ -234,17 +393,13 @@ class SupabaseSyncService {
     }
   }
 
-  /**
-   * Push chapters of a story to Supabase user_chapters table
-   */
   public async pushStoryChapters(storyId: string, chapters?: Chapter[]): Promise<number> {
-    if (!this.isConnected() || !this.client) return 0;
+    if (!this.isConnected() || this.config.provider === 'firebase' || !this.client) return 0;
     try {
       const chs = chapters || await db.getStoryChapters(storyId);
       if (!chs || chs.length === 0) return 0;
 
       let count = 0;
-      // Push in chunks of 30 to avoid payload size errors
       for (let i = 0; i < chs.length; i += 30) {
         const chunk = chs.slice(i, i + 30).map(c => ({
           id: c.id,
@@ -277,12 +432,12 @@ class SupabaseSyncService {
     }
   }
 
-  /**
-   * Pull chapters of a story from Supabase user_chapters table
-   */
   public async pullStoryChapters(storyId: string): Promise<{ count: number; error?: string }> {
-    if (!this.isConnected() || !this.client) {
-      return { count: 0, error: 'Chưa kết nối Supabase Cloud.' };
+    if (!this.isConnected()) {
+      return { count: 0, error: 'Chưa kết nối Cloud Sync.' };
+    }
+    if (this.config.provider === 'firebase' || !this.client) {
+      return { count: 0, error: 'Chế độ Firebase tối ưu đồng bộ vị trí nghe/đọc; hãy tải nội dung chương trực tiếp từ Nguồn Online.' };
     }
     try {
       let allChapters: any[] = [];
@@ -299,9 +454,9 @@ class SupabaseSyncService {
 
         if (error) {
           if (error.code === '42P01') {
-            return { 
-              count: 0, 
-              error: 'Bảng "user_chapters" chưa được tạo trên Supabase Cloud. Hãy chạy mã SQL trong phần Cài đặt.' 
+            return {
+              count: 0,
+              error: 'Bảng "user_chapters" chưa được tạo trên Supabase Cloud.'
             };
           }
           throw error;
@@ -333,42 +488,193 @@ class SupabaseSyncService {
   }
 
   /**
-   * Push a story's latest progress to Cloud
+   * Pull single chapter from Supabase Cloud on-the-fly when resuming audio on another device
    */
-  public async pushStoryProgress(story: Story): Promise<void> {
-    if (!this.isConnected() || !this.client || !this.config.autoSync) return;
-
+  public async pullSingleChapter(storyId: string, chapterNumber: number): Promise<Chapter | null> {
+    if (!this.isConnected() || this.config.provider === 'firebase' || !this.client) return null;
     try {
-      const payload = {
-        id: story.id,
-        user_id: this.config.userId || 'default_user',
-        title: story.title,
-        author: story.author,
-        cover_url: story.coverUrl || '',
-        description: story.description || '',
-        total_chapters: story.totalChapters,
-        current_chapter_number: story.currentChapterNumber,
-        current_progress_percent: story.currentProgressPercent,
-        current_sentence_index: story.currentSentenceIndex,
-        source: story.source,
-        source_url: story.sourceUrl || '',
-        is_favorite: story.isFavorite,
-        last_read_at: story.lastReadAt,
-        created_at: story.createdAt
-      };
+      const { data, error } = await this.client
+        .from('user_chapters')
+        .select('*')
+        .eq('story_id', storyId)
+        .eq('chapter_number', chapterNumber)
+        .limit(1)
+        .maybeSingle();
 
-      await this.client.from('user_stories').upsert(payload);
-    } catch (err) {
-      console.warn('Failed to push story progress to Supabase:', err);
+      if (error || !data || !data.content) return null;
+      const ch: Chapter = {
+        id: `${storyId}_ch_${chapterNumber}`,
+        storyId,
+        chapterNumber,
+        title: data.title || `Chương ${chapterNumber}`,
+        content: data.content,
+        wordCount: data.word_count || 0,
+        sourceUrl: data.source_url
+      };
+      await db.chapters.put(ch);
+      return ch;
+    } catch {
+      return null;
     }
   }
 
   /**
-   * Full two-way sync between Local (IndexedDB) and Cloud (Supabase)
+   * Push a story's latest reading & listening progress (chapter + exact sentence!) to Cloud.
+   * Supports keepalive=true so closing a browser tab or locking the phone still delivers the update!
+   */
+  public async pushStoryProgress(story: Story, opts?: { keepalive?: boolean }): Promise<void> {
+    if (!this.isConnected() || !this.config.autoSync) return;
+
+    const payload = {
+      id: story.id,
+      user_id: this.config.userId || 'default_user',
+      title: story.title,
+      author: story.author,
+      cover_url: story.coverUrl || '',
+      description: story.description || '',
+      total_chapters: story.totalChapters,
+      current_chapter_number: story.currentChapterNumber,
+      current_progress_percent: story.currentProgressPercent,
+      current_sentence_index: story.currentSentenceIndex || 0,
+      source: story.source,
+      source_url: story.sourceUrl || '',
+      is_favorite: story.isFavorite,
+      last_read_at: story.lastReadAt || Date.now(),
+      created_at: story.createdAt || Date.now()
+    };
+
+    try {
+      if (this.config.provider === 'firebase') {
+        const base = normalizeFirebaseBaseUrl(this.config.url);
+        const uKey = sanitizeFirebaseKey(payload.user_id);
+        const sKey = sanitizeFirebaseKey(story.id);
+        await fetch(`${base}/chill_reader/${uKey}/stories/${sKey}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          keepalive: Boolean(opts?.keepalive)
+        });
+        this.lastSyncTime = Date.now();
+        return;
+      }
+
+      if (opts?.keepalive && this.config.url && this.config.anonKey) {
+        const restUrl = `${this.config.url.replace(/\/+$/, '')}/rest/v1/user_stories?on_conflict=id`;
+        await fetch(restUrl, {
+          method: 'POST',
+          headers: {
+            apikey: this.config.anonKey,
+            Authorization: `Bearer ${this.config.anonKey}`,
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=merge-duplicates'
+          },
+          body: JSON.stringify(payload),
+          keepalive: true
+        });
+        this.lastSyncTime = Date.now();
+        return;
+      }
+
+      if (this.client) {
+        await this.client.from('user_stories').upsert(payload);
+        this.lastSyncTime = Date.now();
+      }
+    } catch (err) {
+      console.warn('Failed to push story progress to Cloud:', err);
+    }
+  }
+
+  /**
+   * Fast pre-open check: fetches the latest progress for a story from Cloud BEFORE opening it locally,
+   * matching by exact storyId OR normalized story title so switching devices NEVER overwrites newer progress!
+   */
+  public async pullLatestForStory(story: Story): Promise<{
+    chapterNumber: number;
+    sentenceIndex: number;
+    progressPercent: number;
+    lastReadAt: number;
+    sourceUrl?: string;
+  } | null> {
+    if (!this.isConnected()) return null;
+    const userId = this.config.userId || 'default_user';
+    const targetTitleKey = normalizeStoryTitleKey(story.title);
+
+    try {
+      let candidates: any[] = [];
+
+      if (this.config.provider === 'firebase') {
+        const base = normalizeFirebaseBaseUrl(this.config.url);
+        const uKey = sanitizeFirebaseKey(userId);
+        const res = await fetch(`${base}/chill_reader/${uKey}/stories.json`, {
+          signal: AbortSignal.timeout(2500)
+        });
+        if (res.ok) {
+          const obj = await res.json();
+          if (obj && typeof obj === 'object') {
+            candidates = Object.values(obj);
+          }
+        }
+      } else if (this.client) {
+        const { data } = await Promise.race([
+          this.client.from('user_stories').select('*').eq('user_id', userId),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500))
+        ]);
+        if (Array.isArray(data)) {
+          candidates = data;
+        }
+      }
+
+      const matching = candidates.filter(
+        c => c && (c.id === story.id || (targetTitleKey && normalizeStoryTitleKey(c.title) === targetTitleKey))
+      );
+      if (matching.length === 0) return null;
+
+      matching.sort((a, b) => (b.last_read_at || 0) - (a.last_read_at || 0));
+      const newest = matching[0];
+      return {
+        chapterNumber: Number(newest.current_chapter_number) || 1,
+        sentenceIndex: Number(newest.current_sentence_index) || 0,
+        progressPercent: Number(newest.current_progress_percent) || 0,
+        lastReadAt: Number(newest.last_read_at) || 0,
+        sourceUrl: newest.source_url || undefined
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchAllCloudStoryRows(userId: string): Promise<any[]> {
+    if (this.config.provider === 'firebase') {
+      const base = normalizeFirebaseBaseUrl(this.config.url);
+      const uKey = sanitizeFirebaseKey(userId);
+      const res = await fetch(`${base}/chill_reader/${uKey}/stories.json`, {
+        signal: AbortSignal.timeout(9000)
+      });
+      if (!res.ok) throw new Error(`Firebase HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data || typeof data !== 'object') return [];
+      return Object.values(data);
+    }
+
+    if (!this.client) throw new Error('Chưa kết nối Supabase.');
+    const { data, error } = await this.client
+      .from('user_stories')
+      .select('*')
+      .eq('user_id', userId);
+    if (error) throw error;
+    return data || [];
+  }
+
+  /**
+   * Full two-way sync between Local (IndexedDB) and Cloud (Supabase or Firebase)
+   * Matches by exact story ID AND links cross-source stories sharing the same normalized title!
    */
   public async syncAll(): Promise<{ pushed: number; pulled: number }> {
-    if (!this.isConnected() || !this.client) {
-      throw new Error('Chưa kết nối Supabase.');
+    if (!this.isConnected()) {
+      throw new Error('Chưa kết nối Cloud Sync.');
+    }
+    if (this.isSyncing) {
+      return { pushed: 0, pulled: 0 };
     }
 
     this.isSyncing = true;
@@ -382,130 +688,121 @@ class SupabaseSyncService {
       const userId = this.config.userId || 'default_user';
       const deletedStoryIds = await db.getSetting<string[]>('deletedStoryIds', []);
 
-      // 0. Clean up deleted stories from cloud so they never resurrect
+      // 0. Clean up deleted stories from cloud
       if (deletedStoryIds.length > 0) {
-        try {
-          await this.client.from('user_stories').delete().in('id', deletedStoryIds);
+        if (this.config.provider === 'supabase' && this.client) {
           try {
-            await this.client.from('user_chapters').delete().in('story_id', deletedStoryIds);
+            await this.client.from('user_stories').delete().in('id', deletedStoryIds);
+            try {
+              await this.client.from('user_chapters').delete().in('story_id', deletedStoryIds);
+            } catch {}
           } catch {}
-        } catch (delErr) {
-          console.warn('Error purging deleted stories:', delErr);
+        } else if (this.config.provider === 'firebase') {
+          const base = normalizeFirebaseBaseUrl(this.config.url);
+          const uKey = sanitizeFirebaseKey(userId);
+          await Promise.all(
+            deletedStoryIds.map(id =>
+              fetch(`${base}/chill_reader/${uKey}/stories/${sanitizeFirebaseKey(id)}.json`, {
+                method: 'DELETE'
+              }).catch(() => {})
+            )
+          );
         }
       }
 
-      // 1. Fetch all cloud stories for this user
-      const { data: cloudStories, error } = await this.client
-        .from('user_stories')
-        .select('*')
-        .eq('user_id', userId);
-
-      if (error) throw error;
-
+      // 1. Fetch all cloud stories
+      const cloudStories = await this.fetchAllCloudStoryRows(userId);
       const cloudMap = new Map((cloudStories || []).map(cs => [cs.id, cs]));
+      const cloudByTitle = new Map<string, any>();
+      for (const cs of cloudStories || []) {
+        const tKey = normalizeStoryTitleKey(cs.title);
+        if (!tKey) continue;
+        const prev = cloudByTitle.get(tKey);
+        if (!prev || (cs.last_read_at || 0) > (prev.last_read_at || 0)) {
+          cloudByTitle.set(tKey, cs);
+        }
+      }
 
       // 2. Compare local vs cloud
       for (const local of localStories) {
-        // If local story was previously deleted, remove locally
         if (deletedStoryIds.includes(local.id)) {
           await db.deleteStoryWithChapters(local.id);
           continue;
         }
 
-        const cloud = cloudMap.get(local.id);
+        const tKey = normalizeStoryTitleKey(local.title);
+        const cloud = cloudMap.get(local.id) || (tKey ? cloudByTitle.get(tKey) : undefined);
 
         if (!cloud) {
-          // Push local story to cloud
-          await this.client.from('user_stories').upsert({
-            id: local.id,
-            user_id: userId,
-            title: local.title,
-            author: local.author,
-            cover_url: local.coverUrl || '',
-            description: local.description || '',
-            total_chapters: local.totalChapters,
-            current_chapter_number: local.currentChapterNumber,
-            current_progress_percent: local.currentProgressPercent,
-            current_sentence_index: local.currentSentenceIndex,
-            source: local.source,
-            source_url: local.sourceUrl || '',
-            is_favorite: local.isFavorite,
-            last_read_at: local.lastReadAt,
-            created_at: local.createdAt
-          });
-          // Also try to push chapters
+          await this.pushStoryProgress(local);
           await this.pushStoryChapters(local.id);
           pushed++;
         } else {
-          // Both exist: check which one is newer based on last_read_at
-          if (local.lastReadAt > (cloud.last_read_at || 0)) {
-            // Local is newer -> push to cloud
-            await this.client.from('user_stories').update({
-              current_chapter_number: local.currentChapterNumber,
-              current_progress_percent: local.currentProgressPercent,
-              current_sentence_index: local.currentSentenceIndex,
-              source_url: local.sourceUrl || cloud.source_url || '',
-              is_favorite: local.isFavorite,
-              last_read_at: local.lastReadAt
-            }).eq('id', local.id);
+          const cloudReadAt = Number(cloud.last_read_at) || 0;
+          const localReadAt = Number(local.lastReadAt) || 0;
+
+          if (localReadAt > cloudReadAt) {
+            await this.pushStoryProgress(local);
             pushed++;
-          } else if ((cloud.last_read_at || 0) > local.lastReadAt) {
-            // Cloud is newer -> update local
+          } else if (cloudReadAt > localReadAt) {
+            const nextCh = Number(cloud.current_chapter_number) || 1;
+            const nextSent = Number(cloud.current_sentence_index) || 0;
+            const totalCh = Math.max(local.totalChapters || 1, Number(cloud.total_chapters) || 1);
+            const nextPct = Math.min(100, Math.round((nextCh / totalCh) * 100));
+
             await db.stories.update(local.id, {
-              currentChapterNumber: cloud.current_chapter_number,
-              currentProgressPercent: cloud.current_progress_percent,
-              currentSentenceIndex: cloud.current_sentence_index,
-              sourceUrl: cloud.source_url || local.sourceUrl,
-              isFavorite: cloud.is_favorite,
-              lastReadAt: cloud.last_read_at
+              currentChapterNumber: nextCh,
+              currentProgressPercent: nextPct,
+              currentSentenceIndex: nextSent,
+              sourceUrl: local.sourceUrl || cloud.source_url || undefined,
+              totalChapters: totalCh,
+              isFavorite: Boolean(cloud.is_favorite ?? local.isFavorite),
+              lastReadAt: cloudReadAt
             });
             pulled++;
           }
 
-          // If local has 0 chapters, try pulling chapters from cloud
-          const localChapterCount = await db.chapters.where('storyId').equals(local.id).count();
-          if (localChapterCount === 0) {
-            await this.pullStoryChapters(local.id);
-          } else {
-            // Local has chapters, ensure cloud also has them
-            await this.pushStoryChapters(local.id);
+          if (cloud.id === local.id) {
+            const localChapterCount = await db.chapters.where('storyId').equals(local.id).count();
+            if (localChapterCount === 0) {
+              await this.pullStoryChapters(local.id);
+            } else {
+              await this.pushStoryChapters(local.id);
+            }
           }
 
-          // Remove from cloudMap to find stories only on cloud
-          cloudMap.delete(local.id);
+          cloudMap.delete(cloud.id);
         }
       }
 
-      // 3. Any remaining stories in cloudMap exist ONLY in cloud -> pull to local (unless deleted)
+      // 3. Remaining stories in cloudMap exist ONLY in cloud -> pull to local
+      const existingTitleKeys = new Set(localStories.map(s => normalizeStoryTitleKey(s.title)).filter(Boolean));
+
       for (const [, cloud] of cloudMap) {
-        if (deletedStoryIds.includes(cloud.id)) {
-          // If deleted on this device, skip and remove from cloud
-          try {
-            await this.client.from('user_stories').delete().eq('id', cloud.id);
-          } catch {}
+        if (deletedStoryIds.includes(cloud.id)) continue;
+        const cTitleKey = normalizeStoryTitleKey(cloud.title);
+        if (cTitleKey && existingTitleKeys.has(cTitleKey)) {
           continue;
         }
 
         const newLocalStory: Story = {
           id: cloud.id,
           title: cloud.title,
-          author: cloud.author,
+          author: cloud.author || 'Khuyết danh',
           coverUrl: cloud.cover_url,
-          description: cloud.description,
-          totalChapters: cloud.total_chapters,
-          currentChapterNumber: cloud.current_chapter_number,
-          currentProgressPercent: cloud.current_progress_percent,
-          currentSentenceIndex: cloud.current_sentence_index,
+          description: cloud.description || '',
+          totalChapters: Number(cloud.total_chapters) || 1,
+          currentChapterNumber: Number(cloud.current_chapter_number) || 1,
+          currentProgressPercent: Number(cloud.current_progress_percent) || 0,
+          currentSentenceIndex: Number(cloud.current_sentence_index) || 0,
           source: cloud.source || 'crawler',
           sourceUrl: cloud.source_url || undefined,
-          isFavorite: cloud.is_favorite,
+          isFavorite: Boolean(cloud.is_favorite),
           tags: ['CLOUD_SYNC'],
-          lastReadAt: cloud.last_read_at || Date.now(),
-          createdAt: cloud.created_at || Date.now()
+          lastReadAt: Number(cloud.last_read_at) || Date.now(),
+          createdAt: Number(cloud.created_at) || Date.now()
         };
-        await db.stories.add(newLocalStory);
-
-        // Pull full chapter content from cloud into local IndexedDB
+        await db.stories.put(newLocalStory);
         await this.pullStoryChapters(cloud.id);
         pulled++;
       }

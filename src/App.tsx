@@ -11,9 +11,11 @@ const CrawlView = lazy(() => import('./components/CrawlView').then(m => ({ defau
 const SettingsView = lazy(() => import('./components/SettingsView').then(m => ({ default: m.SettingsView })));
 const ImportModal = lazy(() => import('./components/ImportModal').then(m => ({ default: m.ImportModal })));
 const UpdateModal = lazy(() => import('./components/UpdateModal').then(m => ({ default: m.UpdateModal })));
+import { QuickSyncModal } from './components/QuickSyncModal';
 import { db, DEFAULT_READER_SETTINGS, DEFAULT_TTS_SETTINGS } from './services/db';
 import { ttsEngine, type TTSState } from './services/tts/ttsEngine';
-import { supabaseSync } from './services/sync/supabaseSync';
+import { supabaseSync, normalizeStoryTitleKey, type InstantPositionPayload } from './services/sync/supabaseSync';
+import { fetchStoryDetail, fetchChapterContent, pickBestChapterTitle } from './services/crawler';
 import { appUpdater } from './services/appUpdater';
 import { INITIAL_SAMPLE_STORY } from './services/sampleData';
 import type { Story, Chapter, ReaderSettings, TTSSettings } from './types';
@@ -27,6 +29,7 @@ export const App: React.FC = () => {
   const [currentChapterNumber, setCurrentChapterNumber] = useState<number>(1);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isFullTTSModalOpen, setIsFullTTSModalOpen] = useState(false);
+  const [isQuickSyncModalOpen, setIsQuickSyncModalOpen] = useState(false);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [updateNotification, setUpdateNotification] = useState<string | null>(null);
 
@@ -86,12 +89,23 @@ export const App: React.FC = () => {
     // Run smart LRU audio cache purge silently in background
     db.purgeOldAudioCache().catch(() => {});
 
-    // Listen to background sync events to silently update UI
+    // Listen to background sync events to silently update Library & active Reader position
     const unsubSync = supabaseSync.addListener((isSyncing, lastSyncTime) => {
       if (!isSyncing && lastSyncTime) {
         db.stories.orderBy('lastReadAt').reverse().toArray().then(items => {
           if (items && items.length > 0) {
             setStories(items);
+            setActiveStory(prev => {
+              if (!prev) return null;
+              const synced = items.find(i => i.id === prev.id);
+              if (!synced) return prev;
+              // If not actively playing audio locally and Cloud brought a newer position, update active view!
+              if (ttsEngine.getState() === 'idle' && (synced.lastReadAt || 0) > (prev.lastReadAt || 0)) {
+                setCurrentChapterNumber(synced.currentChapterNumber || 1);
+                setActiveSentenceIndex(synced.currentSentenceIndex || 0);
+              }
+              return synced;
+            });
           }
         });
       }
@@ -179,6 +193,31 @@ export const App: React.FC = () => {
           setActiveStory(prev => prev ? { ...prev, currentChapterNumber: num } : null);
         }
       },
+      onProgressSaved: (storyId, chNum, sentIdx) => {
+        const now = Date.now();
+        setStories(prev => prev.map(s => {
+          if (s.id !== storyId) return s;
+          const pct = Math.min(100, Math.round((chNum / Math.max(1, s.totalChapters || chNum)) * 100));
+          return {
+            ...s,
+            currentChapterNumber: chNum,
+            currentSentenceIndex: sentIdx,
+            currentProgressPercent: pct,
+            lastReadAt: now
+          };
+        }));
+        setActiveStory(prev => {
+          if (!prev || prev.id !== storyId) return prev;
+          const pct = Math.min(100, Math.round((chNum / Math.max(1, prev.totalChapters || chNum)) * 100));
+          return {
+            ...prev,
+            currentChapterNumber: chNum,
+            currentSentenceIndex: sentIdx,
+            currentProgressPercent: pct,
+            lastReadAt: now
+          };
+        });
+      },
       onChapterComplete: async () => {
         if (ttsSettings.autoNextChapter !== false) {
           await ttsEngine.advanceToNextChapter();
@@ -191,37 +230,126 @@ export const App: React.FC = () => {
     };
   }, [ttsSettings.autoNextChapter, activeStory, activeStoryChapters, currentChapterNumber]);
 
-  // Handle open a story in reader or directly in audio mode
+  // Ensure a target chapter's text exists locally (pulling from Cloud or Web Source on-the-fly if needed)
+  const ensureChapterLoaded = async (
+    targetStory: Story,
+    targetChapterNum: number,
+    localChapters: Chapter[]
+  ): Promise<{ chapter: Chapter | undefined; updatedChapters: Chapter[] }> => {
+    let chapter = localChapters.find(c => Number(c.chapterNumber) === Number(targetChapterNum));
+    if (chapter && chapter.content && chapter.content.trim().length > 25) {
+      return { chapter, updatedChapters: localChapters };
+    }
+
+    // 1. Check Dexie chapter table directly
+    const fromDb = await db.getChapter(targetStory.id, targetChapterNum);
+    if (fromDb && fromDb.content && fromDb.content.trim().length > 25) {
+      const nextList = [...localChapters.filter(c => c.chapterNumber !== targetChapterNum), fromDb].sort(
+        (a, b) => a.chapterNumber - b.chapterNumber
+      );
+      return { chapter: fromDb, updatedChapters: nextList };
+    }
+
+    // 2. Try pulling single chapter from Supabase Cloud
+    const fromCloud = await supabaseSync.pullSingleChapter(targetStory.id, targetChapterNum);
+    if (fromCloud && fromCloud.content && fromCloud.content.trim().length > 25) {
+      const nextList = [...localChapters.filter(c => c.chapterNumber !== targetChapterNum), fromCloud].sort(
+        (a, b) => a.chapterNumber - b.chapterNumber
+      );
+      return { chapter: fromCloud, updatedChapters: nextList };
+    }
+
+    // 3. On-the-fly crawl from story.sourceUrl so user can resume listening immediately after switching devices!
+    if (targetStory.sourceUrl) {
+      try {
+        const detail = await fetchStoryDetail(targetStory.sourceUrl);
+        const remoteMeta = detail.chapters.find(c => Number(c.number) === Number(targetChapterNum));
+        if (remoteMeta?.url) {
+          const chData = await fetchChapterContent(remoteMeta.url);
+          if (chData && chData.content && chData.content.trim().length > 25) {
+            const fetchedCh: Chapter = {
+              id: `${targetStory.id}_ch_${targetChapterNum}`,
+              storyId: targetStory.id,
+              chapterNumber: targetChapterNum,
+              title: pickBestChapterTitle(chData.title, remoteMeta.title, targetChapterNum),
+              content: chData.content,
+              wordCount: chData.wordCount,
+              sourceUrl: remoteMeta.url
+            };
+            await db.chapters.put(fetchedCh);
+            const nextList = [...localChapters.filter(c => c.chapterNumber !== targetChapterNum), fetchedCh].sort(
+              (a, b) => a.chapterNumber - b.chapterNumber
+            );
+            return { chapter: fetchedCh, updatedChapters: nextList };
+          }
+        }
+      } catch (e) {
+        console.warn('On-the-fly chapter fetch fallback failed:', e);
+      }
+    }
+
+    return { chapter: chapter || localChapters[0], updatedChapters: localChapters };
+  };
+
+  // Handle open a story in reader or directly in audio mode (with Cloud Pre-Check so we NEVER overwrite newer position!)
   const handleOpenStory = async (story: Story, mode: 'read' | 'listen') => {
     try {
-      const chapters = await db.getStoryChapters(story.id);
-      setActiveStory(story);
-      setActiveStoryChapters(chapters);
-      const startChapterNumber = story.currentChapterNumber || 1;
-      setCurrentChapterNumber(startChapterNumber);
+      let effectiveStory: Story = (await db.stories.get(story.id)) || story;
 
-      // Update last read time
-      await db.stories.update(story.id, { lastReadAt: Date.now() });
+      // Fast Cloud Check BEFORE touching lastReadAt!
+      if (supabaseSync.isConnected()) {
+        const cloudLatest = await supabaseSync.pullLatestForStory(effectiveStory);
+        if (cloudLatest && cloudLatest.lastReadAt > (effectiveStory.lastReadAt || 0)) {
+          effectiveStory = {
+            ...effectiveStory,
+            currentChapterNumber: cloudLatest.chapterNumber || effectiveStory.currentChapterNumber || 1,
+            currentSentenceIndex: cloudLatest.sentenceIndex ?? 0,
+            currentProgressPercent: cloudLatest.progressPercent || effectiveStory.currentProgressPercent || 0,
+            sourceUrl: effectiveStory.sourceUrl || cloudLatest.sourceUrl,
+            lastReadAt: cloudLatest.lastReadAt
+          };
+          await db.stories.update(effectiveStory.id, {
+            currentChapterNumber: effectiveStory.currentChapterNumber,
+            currentSentenceIndex: effectiveStory.currentSentenceIndex,
+            currentProgressPercent: effectiveStory.currentProgressPercent,
+            sourceUrl: effectiveStory.sourceUrl,
+            lastReadAt: effectiveStory.lastReadAt
+          });
+          setStories(prev => prev.map(s => (s.id === effectiveStory.id ? effectiveStory : s)));
+        }
+      }
+
+      let chapters = await db.getStoryChapters(effectiveStory.id);
+      const startChapterNumber = effectiveStory.currentChapterNumber || 1;
+      const startSentenceIndex = effectiveStory.currentSentenceIndex || 0;
+
+      setActiveStory(effectiveStory);
+      setActiveStoryChapters(chapters);
+      setCurrentChapterNumber(startChapterNumber);
+      setActiveSentenceIndex(startSentenceIndex);
 
       if (mode === 'listen') {
-        setPlayingStory({ title: story.title, author: story.author, coverUrl: story.coverUrl });
-        let chapter = chapters.find(c => c.chapterNumber === startChapterNumber) || chapters[0];
-        if (chapter && (!chapter.content || chapter.content.trim().length === 0)) {
-          const full = await db.getChapter(story.id, chapter.chapterNumber);
-          if (full && full.content) chapter = full;
-        }
-        if (chapter) {
+        setPlayingStory({
+          title: effectiveStory.title,
+          author: effectiveStory.author,
+          coverUrl: effectiveStory.coverUrl
+        });
+        const ensured = await ensureChapterLoaded(effectiveStory, startChapterNumber, chapters);
+        chapters = ensured.updatedChapters;
+        setActiveStoryChapters(chapters);
+
+        if (ensured.chapter && ensured.chapter.content) {
           ttsEngine.loadChapter(
-            chapter.content || '',
+            ensured.chapter.content,
             {
-              title: story.title,
-              author: story.author,
-              chapterTitle: chapter.title,
-              coverUrl: story.coverUrl,
-              storyId: story.id,
-              chapterNumber: chapter.chapterNumber
+              title: effectiveStory.title,
+              author: effectiveStory.author,
+              chapterTitle: ensured.chapter.title,
+              coverUrl: effectiveStory.coverUrl,
+              storyId: effectiveStory.id,
+              chapterNumber: ensured.chapter.chapterNumber
             },
-            story.currentSentenceIndex || 0
+            startSentenceIndex
           );
           ttsEngine.play();
           setIsFullTTSModalOpen(true);
@@ -232,30 +360,86 @@ export const App: React.FC = () => {
     }
   };
 
+  // Handle Instant Position Handoff Code (CRPOS:...) across Web & App without needing Cloud setup
+  const handleApplyPositionHandoff = async (payload: InstantPositionPayload) => {
+    const allLocal = await db.stories.toArray();
+    const normTarget = normalizeStoryTitleKey(payload.title);
+    let target =
+      allLocal.find(s => s.id === payload.id) ||
+      allLocal.find(s => normTarget && normalizeStoryTitleKey(s.title) === normTarget);
+
+    const now = Date.now();
+    if (!target) {
+      target = {
+        id: payload.id,
+        title: payload.title,
+        author: payload.author || 'Đang cập nhật',
+        description: payload.title,
+        coverUrl: payload.coverUrl,
+        totalChapters: payload.totalChapters || payload.chapterNumber,
+        currentChapterNumber: payload.chapterNumber,
+        currentSentenceIndex: payload.sentenceIndex || 0,
+        currentProgressPercent: Math.min(
+          100,
+          Math.round((payload.chapterNumber / Math.max(1, payload.totalChapters || payload.chapterNumber)) * 100)
+        ),
+        source: 'crawler',
+        sourceUrl: payload.sourceUrl,
+        isFavorite: false,
+        tags: ['HANDOFF'],
+        lastReadAt: now,
+        createdAt: now
+      };
+      await db.stories.put(target);
+      setStories(prev => [target!, ...prev]);
+    } else {
+      target = {
+        ...target,
+        currentChapterNumber: payload.chapterNumber,
+        currentSentenceIndex: payload.sentenceIndex || 0,
+        sourceUrl: target.sourceUrl || payload.sourceUrl,
+        lastReadAt: now
+      };
+      await db.stories.update(target.id, {
+        currentChapterNumber: target.currentChapterNumber,
+        currentSentenceIndex: target.currentSentenceIndex,
+        sourceUrl: target.sourceUrl,
+        lastReadAt: now
+      });
+      setStories(prev => prev.map(s => (s.id === target!.id ? target! : s)));
+    }
+
+    await handleOpenStory(target, 'listen');
+  };
+
   // Change chapter in reader
   const handleSelectChapter = async (chapterNumber: number, autoStartListen: boolean = false) => {
     const chNum = Number(chapterNumber);
     setCurrentChapterNumber(chNum);
     if (!activeStory) return;
 
-    // Calculate progress
-    const progressPercent = activeStoryChapters.length > 0
-      ? Math.round((chNum / activeStoryChapters.length) * 100)
-      : 0;
+    // Calculate progress and reset sentence index to 0 for new chapter
+    const totalCh = Math.max(activeStory.totalChapters || 0, activeStoryChapters.length, chNum);
+    const progressPercent = totalCh > 0 ? Math.min(100, Math.round((chNum / totalCh) * 100)) : 0;
+    const now = Date.now();
+    setActiveSentenceIndex(0);
 
     await db.stories.update(activeStory.id, {
       currentChapterNumber: chNum,
+      currentSentenceIndex: 0,
       currentProgressPercent: progressPercent,
-      lastReadAt: Date.now()
+      lastReadAt: now
     });
 
     const updatedStory: Story = {
       ...activeStory,
       currentChapterNumber: chNum,
+      currentSentenceIndex: 0,
       currentProgressPercent: progressPercent,
-      lastReadAt: Date.now()
+      lastReadAt: now
     };
 
+    setActiveStory(updatedStory);
     setStories(prev => prev.map(s => s.id === activeStory.id ? updatedStory : s));
     supabaseSync.pushStoryProgress(updatedStory);
 
@@ -296,6 +480,7 @@ export const App: React.FC = () => {
       }
     }
     if (chapter) {
+      const resumeIdx = activeSentenceIndex > 0 ? activeSentenceIndex : (activeStory.currentSentenceIndex || 0);
       ttsEngine.loadChapter(
         chapter.content || '',
         {
@@ -306,7 +491,7 @@ export const App: React.FC = () => {
           storyId: activeStory.id,
           chapterNumber: chapter.chapterNumber
         },
-        activeSentenceIndex || 0
+        resumeIdx
       );
       ttsEngine.play();
     }
@@ -458,6 +643,7 @@ export const App: React.FC = () => {
                 onOpenImport={() => setIsImportModalOpen(true)}
                 onOpenCrawler={() => setCurrentTab('crawler')}
                 onOpenSettings={() => setCurrentTab('settings')}
+                onOpenQuickSync={() => setIsQuickSyncModalOpen(true)}
                 onReloadStories={loadLibrary}
               />
             )}
@@ -541,7 +727,34 @@ export const App: React.FC = () => {
         }}
         hasPreviousChapter={activeStory ? currentChapterNumber > 1 : (ttsEngine.getCurrentChapterNumber() > 1)}
         hasNextChapter={activeStory && activeStoryChapters.length > 0 ? currentChapterNumber < activeStoryChapters.length : true}
+        onOpenQuickSync={() => setIsQuickSyncModalOpen(true)}
       />
+
+      {/* 1-Tap Cross-Device Web <-> App Sync & Instant Position Handoff Modal */}
+      {isQuickSyncModalOpen && (
+        <QuickSyncModal
+          isOpen={isQuickSyncModalOpen}
+          onClose={() => setIsQuickSyncModalOpen(false)}
+          activeStory={
+            activeStory ||
+            stories.find(s => s.id === ttsEngine.getCurrentStoryId()) ||
+            stories[0] ||
+            null
+          }
+          currentChapterNumber={
+            ttsState !== 'idle' && ttsEngine.getCurrentChapterNumber() > 0
+              ? ttsEngine.getCurrentChapterNumber()
+              : currentChapterNumber
+          }
+          currentSentenceIndex={
+            ttsState !== 'idle'
+              ? ttsEngine.getCurrentSentenceIndex()
+              : activeSentenceIndex
+          }
+          onSynced={loadLibrary}
+          onApplyPositionHandoff={handleApplyPositionHandoff}
+        />
+      )}
 
       {/* File Import Modal (.txt, .epub, .pdf) */}
       {isImportModalOpen && (
