@@ -51,7 +51,7 @@ jobs:
             versionData.versionCode = versionCode;
             versionData.buildTime = new Date().toISOString();
             versionData.commit = process.env.GITHUB_SHA || '';
-            versionData.downloadUrl = 'https://github.com/PrimiasArt/Chill-reader/releases/download/android-apk-latest/ChillReader-v1.0.apk';
+            versionData.downloadUrl = 'https://github.com/PrimiasArt/Chill-reader/releases/download/v' + versionName + '/ChillReader-v' + versionName + '.apk';
             versionData.releaseNotes = releaseNotes;
 
             fs.writeFileSync('./public/version.json', JSON.stringify(versionData, null, 2));

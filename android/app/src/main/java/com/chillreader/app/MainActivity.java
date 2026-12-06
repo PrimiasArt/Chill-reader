@@ -2,6 +2,7 @@ package com.chillreader.app;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.net.Uri;
 import android.os.Build;
@@ -12,6 +13,8 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
+import android.util.Base64;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
@@ -28,8 +31,6 @@ import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
-import android.util.Base64;
-import android.speech.tts.Voice;
 import java.util.Locale;
 import java.util.Set;
 import org.json.JSONArray;
@@ -39,8 +40,11 @@ public class MainActivity extends BridgeActivity {
     private static volatile MainActivity sInstance = null;
     private static volatile boolean sIsWebPlaying = false;
 
-    private TextToSpeech nativeTts;
-    private boolean isNativeTtsReady = false;
+    private final AndroidMediaBridge mediaBridge = new AndroidMediaBridge();
+    private boolean isBridgeAttached = false;
+
+    private TextToSpeech sampleTts;
+    private boolean isSampleTtsReady = false;
     private long lastBackPressTime = 0;
 
     public static MainActivity getInstance() {
@@ -54,10 +58,30 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /**
+     * CRITICAL FIX: Attach JavascriptInterface BEFORE super.load() calls webView.loadUrl()!
+     * Per Android WebView specification, addJavascriptInterface only injects into JS contexts
+     * on the NEXT loadUrl(). Attaching after super.onCreate() caused window.AndroidMedia to be
+     * undefined in React SPA, forcing fallback to WebView speechSynthesis which dies on screen-off!
+     */
+    @Override
+    protected void load() {
+        try {
+            WebView preLoadWebView = findViewById(com.getcapacitor.android.R.id.webview);
+            if (preLoadWebView != null) {
+                configureAndAttachWebView(preLoadWebView);
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+        super.load();
+        setupWebViewBridge();
+    }
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
         sInstance = this;
+        super.onCreate(savedInstanceState);
 
         final Thread.UncaughtExceptionHandler defaultHandler = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
@@ -82,7 +106,7 @@ public class MainActivity extends BridgeActivity {
                 requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 101);
             }
         }
-        initNativeTts();
+        initSampleTts();
         setupWebViewBridge();
     }
 
@@ -103,6 +127,8 @@ public class MainActivity extends BridgeActivity {
                 webView.onResume();
                 webView.resumeTimers();
             }
+            // Immediately sync UI & DB with whatever chapter/sentence MediaPlaybackService reached while screen was off
+            sendWebViewCommand("window.ttsEngine && window.ttsEngine.syncNativePlaybackIndex && window.ttsEngine.syncNativePlaybackIndex()");
         } catch (Throwable ignored) {}
     }
 
@@ -110,24 +136,13 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         super.onPause();
         keepWebViewAliveIfPlaying();
-        new Handler(Looper.getMainLooper()).postDelayed(this::keepWebViewAliveIfPlaying, 100);
-        new Handler(Looper.getMainLooper()).postDelayed(this::keepWebViewAliveIfPlaying, 500);
+        new Handler(Looper.getMainLooper()).postDelayed(this::keepWebViewAliveIfPlaying, 150);
     }
 
     @Override
     public void onStop() {
         super.onStop();
         keepWebViewAliveIfPlaying();
-        new Handler(Looper.getMainLooper()).postDelayed(this::keepWebViewAliveIfPlaying, 100);
-        new Handler(Looper.getMainLooper()).postDelayed(this::keepWebViewAliveIfPlaying, 500);
-    }
-
-    @Override
-    public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus) {
-            keepWebViewAliveIfPlaying();
-        }
     }
 
     private void keepWebViewAliveIfPlaying() {
@@ -144,16 +159,27 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private void configureAndAttachWebView(WebView webView) {
+        if (webView == null) return;
+        try {
+            WebSettings settings = webView.getSettings();
+            settings.setMediaPlaybackRequiresUserGesture(false);
+            settings.setDomStorageEnabled(true);
+            settings.setDatabaseEnabled(true);
+            if (!isBridgeAttached) {
+                webView.addJavascriptInterface(mediaBridge, "AndroidMedia");
+                isBridgeAttached = true;
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
     private void setupWebViewBridge() {
         try {
-            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            WebView webView = getBridge() != null ? getBridge().getWebView() : findViewById(com.getcapacitor.android.R.id.webview);
             if (webView != null) {
-                WebSettings settings = webView.getSettings();
-                settings.setMediaPlaybackRequiresUserGesture(false);
-                settings.setDomStorageEnabled(true);
-                settings.setDatabaseEnabled(true);
-                
-                webView.addJavascriptInterface(new AndroidMediaBridge(), "AndroidMedia");
+                configureAndAttachWebView(webView);
             }
         } catch (Exception e) {
             e.printStackTrace();
@@ -165,10 +191,6 @@ public class MainActivity extends BridgeActivity {
             try {
                 WebView webView = getBridge() != null ? getBridge().getWebView() : null;
                 if (webView != null) {
-                    try {
-                        webView.onResume();
-                        webView.resumeTimers();
-                    } catch (Throwable ignored) {}
                     webView.evaluateJavascript(js, null);
                 }
             } catch (Exception e) {
@@ -177,20 +199,20 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
-    private void initNativeTts() {
+    private void initSampleTts() {
         try {
             String bestEngine = MediaPlaybackService.findBestTtsEngine(getApplicationContext());
             TextToSpeech.OnInitListener initListener = status -> {
                 if (status == TextToSpeech.SUCCESS) {
                     try {
-                        int result = nativeTts.setLanguage(new Locale("vi", "VN"));
+                        int result = sampleTts.setLanguage(new Locale("vi", "VN"));
                         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                            nativeTts.setLanguage(new Locale("vi"));
+                            sampleTts.setLanguage(new Locale("vi"));
                         }
                     } catch (Exception ignored) {}
-                    isNativeTtsReady = true;
+                    isSampleTtsReady = true;
 
-                    nativeTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    sampleTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override
                         public void onStart(String utteranceId) {
                             sendWebViewCommand("window.ttsEngine && window.ttsEngine.onNativeUtteranceStart && window.ttsEngine.onNativeUtteranceStart('" + utteranceId + "')");
@@ -207,18 +229,18 @@ public class MainActivity extends BridgeActivity {
                         }
                     });
                 } else {
-                    isNativeTtsReady = false;
+                    isSampleTtsReady = false;
                 }
             };
 
             if (bestEngine != null) {
-                nativeTts = new TextToSpeech(getApplicationContext(), initListener, bestEngine);
+                sampleTts = new TextToSpeech(getApplicationContext(), initListener, bestEngine);
             } else {
-                nativeTts = new TextToSpeech(getApplicationContext(), initListener);
+                sampleTts = new TextToSpeech(getApplicationContext(), initListener);
             }
         } catch (Exception e) {
             e.printStackTrace();
-            isNativeTtsReady = false;
+            isSampleTtsReady = false;
         }
     }
 
@@ -226,7 +248,9 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean isNativeTtsReady() {
             try {
-                return isNativeTtsReady && nativeTts != null;
+                MediaPlaybackService svc = MediaPlaybackService.getInstance();
+                if (svc != null && svc.isNativeTtsReady()) return true;
+                return isSampleTtsReady && sampleTts != null;
             } catch (Throwable t) {
                 return false;
             }
@@ -235,13 +259,10 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String getNativeVoicesJson() {
             try {
-                TextToSpeech tts = nativeTts;
-                if (tts == null) {
-                    MediaPlaybackService svc = MediaPlaybackService.getInstance();
-                    if (svc != null) {
-                        tts = svc.getNativeTtsInstance();
-                    }
-                }
+                MediaPlaybackService svc = MediaPlaybackService.getInstance();
+                TextToSpeech tts = (svc != null && svc.getNativeTtsInstance() != null)
+                    ? svc.getNativeTtsInstance()
+                    : sampleTts;
                 if (tts != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                     Set<Voice> voices = tts.getVoices();
                     if (voices != null && !voices.isEmpty()) {
@@ -273,20 +294,18 @@ public class MainActivity extends BridgeActivity {
         public String checkVietnameseTtsStatus() {
             JSONObject result = new JSONObject();
             try {
-                TextToSpeech tts = nativeTts;
-                if (tts == null) {
-                    MediaPlaybackService svc = MediaPlaybackService.getInstance();
-                    if (svc != null) tts = svc.getNativeTtsInstance();
-                }
+                MediaPlaybackService svc = MediaPlaybackService.getInstance();
+                TextToSpeech tts = (svc != null && svc.getNativeTtsInstance() != null)
+                    ? svc.getNativeTtsInstance()
+                    : sampleTts;
                 String currentEngine = "";
                 if (tts != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.ICE_CREAM_SANDWICH_MR1) {
                     currentEngine = tts.getDefaultEngine();
                 }
                 result.put("engine", currentEngine != null ? currentEngine : "");
 
-                if (tts != null && isNativeTtsReady) {
+                if (tts != null && (isSampleTtsReady || (svc != null && svc.isNativeTtsReady()))) {
                     boolean hasOfflineVoice = false;
-                    boolean hasNetworkVoice = false;
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         try {
                             Set<Voice> voices = tts.getVoices();
@@ -294,12 +313,8 @@ public class MainActivity extends BridgeActivity {
                                 for (Voice v : voices) {
                                     if (v != null && v.getLocale() != null) {
                                         String lang = v.getLocale().getLanguage();
-                                        if ("vi".equalsIgnoreCase(lang)) {
-                                            if (!v.isNetworkConnectionRequired()) {
-                                                hasOfflineVoice = true;
-                                            } else {
-                                                hasNetworkVoice = true;
-                                            }
+                                        if ("vi".equalsIgnoreCase(lang) && !v.isNetworkConnectionRequired()) {
+                                            hasOfflineVoice = true;
                                         }
                                     }
                                 }
@@ -353,13 +368,13 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void speakNative(String text, float rate, float pitch, String utteranceId) {
             try {
-                if (nativeTts == null || !isNativeTtsReady) return;
+                if (sampleTts == null || !isSampleTtsReady) return;
                 runOnUiThread(() -> {
                     try {
-                        nativeTts.setSpeechRate(rate);
-                        nativeTts.setPitch(pitch);
+                        sampleTts.setSpeechRate(rate);
+                        sampleTts.setPitch(pitch);
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                            nativeTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
+                            sampleTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
                         }
                     } catch (Throwable e) {
                         e.printStackTrace();
@@ -377,10 +392,10 @@ public class MainActivity extends BridgeActivity {
                 if (service != null) {
                     service.stopNativeTts();
                 }
-                if (nativeTts != null) {
+                if (sampleTts != null) {
                     runOnUiThread(() -> {
                         try {
-                            nativeTts.stop();
+                            sampleTts.stop();
                         } catch (Throwable ignored) {}
                     });
                 }
@@ -401,12 +416,12 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void updateMedia(
-            String chapterTitle, 
-            String bookTitle, 
-            String author, 
-            boolean isPlaying, 
-            String coverUrl, 
-            int currentSentence, 
+            String chapterTitle,
+            String bookTitle,
+            String author,
+            boolean isPlaying,
+            String coverUrl,
+            int currentSentence,
             int totalSentences
         ) {
             try {
@@ -462,10 +477,43 @@ public class MainActivity extends BridgeActivity {
             float pitch,
             String voiceURI
         ) {
+            startNativeChapterPlaybackFull(
+                "",
+                0,
+                chapterTitle,
+                bookTitle,
+                author,
+                coverUrl,
+                sentencesJson,
+                startIndex,
+                rate,
+                pitch,
+                voiceURI,
+                true
+            );
+        }
+
+        @JavascriptInterface
+        public void startNativeChapterPlaybackFull(
+            String storyId,
+            int chapterNumber,
+            String chapterTitle,
+            String bookTitle,
+            String author,
+            String coverUrl,
+            String sentencesJson,
+            int startIndex,
+            float rate,
+            float pitch,
+            String voiceURI,
+            boolean autoNextChapter
+        ) {
             try {
                 runOnUiThread(() -> {
-                    MediaPlaybackService.startNativeQueue(
+                    MediaPlaybackService.startNativeQueueFull(
                         MainActivity.this,
+                        storyId,
+                        chapterNumber,
                         chapterTitle,
                         bookTitle,
                         author,
@@ -474,12 +522,76 @@ public class MainActivity extends BridgeActivity {
                         startIndex,
                         rate,
                         pitch,
-                        voiceURI
+                        voiceURI,
+                        autoNextChapter
                     );
                 });
             } catch (Throwable t) {
                 t.printStackTrace();
             }
+        }
+
+        @JavascriptInterface
+        public void setUpcomingChaptersQueue(String queueJson) {
+            try {
+                MediaPlaybackService.saveUpcomingQueueToDisk(MainActivity.this, queueJson);
+                MediaPlaybackService service = MediaPlaybackService.getInstance();
+                if (service != null) {
+                    service.setUpcomingChaptersJson(queueJson);
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
+            }
+        }
+
+        @JavascriptInterface
+        public void setAutoNextChapter(boolean autoNext) {
+            try {
+                MediaPlaybackService service = MediaPlaybackService.getInstance();
+                if (service != null) {
+                    service.setAutoNextChapter(autoNext);
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
+            }
+        }
+
+        @JavascriptInterface
+        public String getNativePlaybackStateJson() {
+            try {
+                MediaPlaybackService service = MediaPlaybackService.getInstance();
+                if (service != null && service.isNativeTtsMode()) {
+                    JSONObject obj = new JSONObject();
+                    obj.put("active", true);
+                    obj.put("isPlaying", MediaPlaybackService.isPlaying());
+                    obj.put("storyId", service.getCurrentStoryId());
+                    obj.put("chapterNumber", service.getCurrentChapterNumber());
+                    obj.put("chapterTitle", service.getCurrentChapterTitle());
+                    obj.put("sentenceIndex", service.getNativeSentenceIndex());
+                    obj.put("updatedAt", System.currentTimeMillis());
+                    return obj.toString();
+                }
+
+                // Fallback to persisted SharedPreferences if service stopped after overnight session
+                SharedPreferences prefs = getSharedPreferences(MediaPlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
+                String savedStoryId = prefs.getString("saved_story_id", "");
+                int savedChNum = prefs.getInt("saved_chapter_number", 0);
+                int savedSentIdx = prefs.getInt("saved_sentence_index", 0);
+                long savedAt = prefs.getLong("saved_updated_at", 0L);
+                if (savedStoryId != null && !savedStoryId.isEmpty() && savedChNum > 0) {
+                    JSONObject obj = new JSONObject();
+                    obj.put("active", false);
+                    obj.put("isPlaying", false);
+                    obj.put("storyId", savedStoryId);
+                    obj.put("chapterNumber", savedChNum);
+                    obj.put("sentenceIndex", savedSentIdx);
+                    obj.put("updatedAt", savedAt);
+                    return obj.toString();
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
+            }
+            return "{}";
         }
 
         @JavascriptInterface
@@ -547,7 +659,7 @@ public class MainActivity extends BridgeActivity {
                 if (service != null) {
                     return service.isPlayAlongOtherApps();
                 }
-                android.content.SharedPreferences prefs = getSharedPreferences(MediaPlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
+                SharedPreferences prefs = getSharedPreferences(MediaPlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
                 return prefs.getBoolean(MediaPlaybackService.PREF_PLAY_ALONG, true);
             } catch (Throwable t) {
                 return true;
@@ -597,11 +709,8 @@ public class MainActivity extends BridgeActivity {
                 String cleanVoice = (voice != null && !voice.isEmpty()) ? voice : "edge:vi-VN-NamMinhNeural";
                 String trimmed = text.trim();
 
-                // 1. Exact key with voice, rate, pitch
                 writeFileBytes(new File(cacheDir, "sent_" + md5(cleanVoice + "_" + rate + "_" + pitch + "_" + text) + ".mp3"), audioBytes);
-                // 2. Normalized key (1.0 rate & pitch) so playback at any speed matches
                 writeFileBytes(new File(cacheDir, "sent_" + md5(cleanVoice + "_1.0_1.0_" + text) + ".mp3"), audioBytes);
-                // 3. Text-only key (fallback for any voice / rate)
                 writeFileBytes(new File(cacheDir, "sent_txt_" + md5(trimmed) + ".mp3"), audioBytes);
                 return true;
             } catch (Throwable t) {
@@ -703,8 +812,8 @@ public class MainActivity extends BridgeActivity {
         public String getAppVersionInfo() {
             try {
                 PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-                long vCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P 
-                    ? pInfo.getLongVersionCode() 
+                long vCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? pInfo.getLongVersionCode()
                     : (long) pInfo.versionCode;
                 return "{\"versionCode\":" + vCode + ",\"versionName\":\"" + pInfo.versionName + "\"}";
             } catch (Exception e) {
@@ -746,7 +855,7 @@ public class MainActivity extends BridgeActivity {
                 HttpURLConnection connection = null;
                 try {
                     sendWebViewCommand("window.appUpdater && window.appUpdater.onDownloadProgress && window.appUpdater.onDownloadProgress(0, 100, 0)");
-                    
+
                     URL url = new URL(downloadUrl);
                     connection = (HttpURLConnection) url.openConnection();
                     connection.setInstanceFollowRedirects(true);
@@ -755,8 +864,8 @@ public class MainActivity extends BridgeActivity {
                     connection.connect();
 
                     int responseCode = connection.getResponseCode();
-                    if (responseCode == HttpURLConnection.HTTP_MOVED_TEMP || 
-                        responseCode == HttpURLConnection.HTTP_MOVED_PERM || 
+                    if (responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
+                        responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
                         responseCode == HttpURLConnection.HTTP_SEE_OTHER) {
                         String newUrl = connection.getHeaderField("Location");
                         connection.disconnect();
@@ -844,8 +953,8 @@ public class MainActivity extends BridgeActivity {
 
             Intent intent = new Intent(Intent.ACTION_VIEW);
             Uri apkUri = FileProvider.getUriForFile(
-                this, 
-                getPackageName() + ".fileprovider", 
+                this,
+                getPackageName() + ".fileprovider",
                 apkFile
             );
             intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
@@ -865,7 +974,6 @@ public class MainActivity extends BridgeActivity {
             webView.evaluateJavascript("window.handleAndroidBack ? window.handleAndroidBack() : false", value -> {
                 String cleanVal = value != null ? value.replace("\"", "").trim() : "false";
                 if ("true".equalsIgnoreCase(cleanVal) || "handled".equalsIgnoreCase(cleanVal)) {
-                    // Handled internally in web app (returned to library, closed modal, etc.)
                     return;
                 }
 
@@ -902,15 +1010,14 @@ public class MainActivity extends BridgeActivity {
         if (sInstance == this) {
             sInstance = null;
         }
-        if (nativeTts != null) {
+        // Only clean up MainActivity's sample preview TTS; NEVER touch MediaPlaybackService!
+        if (sampleTts != null) {
             try {
-                if (!MediaPlaybackService.isPlaying()) {
-                    nativeTts.stop();
-                    nativeTts.shutdown();
-                    nativeTts = null;
-                    isNativeTtsReady = false;
-                }
+                sampleTts.stop();
+                sampleTts.shutdown();
             } catch (Exception ignored) {}
+            sampleTts = null;
+            isSampleTtsReady = false;
         }
     }
 }

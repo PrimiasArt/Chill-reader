@@ -10,15 +10,14 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
-import android.media.AudioPlaybackConfiguration;
 import android.media.AudioTrack;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
@@ -26,7 +25,6 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
-import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -38,7 +36,6 @@ import android.os.PowerManager;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
-import java.util.Set;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
@@ -46,32 +43,40 @@ import android.util.Base64;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import androidx.media.app.NotificationCompat.MediaStyle;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
- * Foreground Audio Playback Service for Chill Reader.
- * - Guarantees background audio continuity without sleep stutter (WakeLock + WifiLock).
- * - Implements Native Offline TextToSpeech queue directly in Java so local voices read
- *   persistently through the night without dependency on paused WebViews.
- * - Integrates seamlessly with Android 11+ System Media Player & Lock Screen controls.
- * - Handles Audio Focus changes (pauses on calls/navigation, resumes automatically).
- * - Allows concurrent playback alongside other apps/games without silent focus interruptions.
+ * Ironclad Foreground Audio Playback Service for Chill Reader:
+ * 1. Renders offline Vietnamese TTS via TextToSpeech.synthesizeToFile() into local WAV files
+ *    and plays them directly inside THIS Foreground Service's MediaPlayer (with kernel PARTIAL_WAKE_LOCK
+ *    and USAGE_MEDIA), eliminating cross-process TTS interruption when screen turns off on OEM ROMs.
+ * 2. Pre-synthesizes upcoming sentences (N+1, N+2) while sentence N plays for 0ms gapless transitions.
+ * 3. Holds an autonomous multi-chapter queue in Java so chapters advance all night with screen off
+ *    even when Android freezes the Chromium WebView in Doze mode.
+ * 4. Monitors ACTION_SCREEN_OFF and auto-recovers from any lockscreen audio transition glitch.
  */
 public class MediaPlaybackService extends Service {
     public static final String CHANNEL_ID = "chill_reader_playback_v3";
@@ -79,6 +84,8 @@ public class MediaPlaybackService extends Service {
 
     public static final String PREFS_NAME = "chill_reader_playback_prefs";
     public static final String PREF_PLAY_ALONG = "pref_play_along_other_apps";
+    private static final String UPCOMING_QUEUE_FILENAME = "upcoming_chapters_queue.json";
+    private static final String CURRENT_SENTENCES_FILENAME = "current_chapter_sentences.json";
 
     public static final String ACTION_PLAY_PAUSE = "com.chillreader.ACTION_PLAY_PAUSE";
     public static final String ACTION_NEXT = "com.chillreader.ACTION_NEXT";
@@ -90,6 +97,8 @@ public class MediaPlaybackService extends Service {
     public static final String ACTION_START_NATIVE_QUEUE = "com.chillreader.ACTION_START_NATIVE_QUEUE";
     public static final String ACTION_SET_AUDIO_FOCUS_MODE = "com.chillreader.ACTION_SET_AUDIO_FOCUS_MODE";
 
+    public static final String EXTRA_STORY_ID = "extra_story_id";
+    public static final String EXTRA_CHAPTER_NUMBER = "extra_chapter_number";
     public static final String EXTRA_CHAPTER_TITLE = "extra_chapter_title";
     public static final String EXTRA_BOOK_TITLE = "extra_book_title";
     public static final String EXTRA_AUTHOR = "extra_author";
@@ -103,11 +112,26 @@ public class MediaPlaybackService extends Service {
     public static final String EXTRA_PITCH = "extra_pitch";
     public static final String EXTRA_PLAY_ALONG_OTHER_APPS = "extra_play_along_other_apps";
     public static final String EXTRA_VOICE_URI = "extra_voice_uri";
+    public static final String EXTRA_AUTO_NEXT_CHAPTER = "extra_auto_next_chapter";
+
+    private interface SynthDoneCallback {
+        void onComplete(boolean success);
+    }
+
+    private static class QueuedChapter {
+        String storyId;
+        int chapterNumber;
+        String chapterTitle;
+        List<String> sentences;
+    }
 
     private static volatile MediaPlaybackService sInstance = null;
     private static volatile boolean sIsPlaying = false;
     private volatile boolean playAlongOtherApps = true;
+    private volatile boolean autoNextChapter = true;
     private volatile boolean pausedBySystem = false;
+    private volatile boolean intentionalNativeStop = false;
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private HandlerThread playbackThread = null;
     private Handler playbackHandler = null;
@@ -124,6 +148,8 @@ public class MediaPlaybackService extends Service {
     private MediaSessionCompat mediaSession;
     private BroadcastReceiver mediaActionReceiver;
     private boolean isReceiverRegistered = false;
+    private BroadcastReceiver screenStateReceiver;
+    private boolean isScreenReceiverRegistered = false;
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -135,10 +161,14 @@ public class MediaPlaybackService extends Service {
     private BroadcastReceiver alarmAlertReceiver;
     private boolean isAlarmReceiverRegistered = false;
 
-    // Native Offline TextToSpeech queue
+    // Native Offline TextToSpeech & WAV Synthesis Map
     private TextToSpeech nativeTts;
     private volatile boolean isNativeTtsReady = false;
+    private final Map<String, SynthDoneCallback> pendingSynthCallbacks = new ConcurrentHashMap<>();
+    private final Set<String> activePreSynthKeys = ConcurrentHashMap.newKeySet();
+
     private final List<String> nativeSentences = new ArrayList<>();
+    private final List<QueuedChapter> upcomingChapters = new ArrayList<>();
     private volatile int nativeSentenceIndex = 0;
     private volatile float nativeRate = 1.0f;
     private volatile float nativePitch = 1.0f;
@@ -146,24 +176,27 @@ public class MediaPlaybackService extends Service {
     private volatile String selectedVoiceName = "";
     private volatile String currentSpeakingUtteranceId = "";
 
-    // Online Audio Player (for Edge TTS / Google TTS native background streaming)
-    private MediaPlayer onlinePlayer = null;
-    private volatile int currentOnlineSentenceToken = 0;
+    // Unified Foreground MediaPlayer (plays both synthesized offline WAVs and cached online MP3s!)
+    private MediaPlayer activeMediaPlayer = null;
+    private volatile boolean isMediaPlayerPrepared = false;
+    private volatile int currentPlaybackToken = 0;
     private final ExecutorService onlineTtsExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService prefetchExecutor = Executors.newFixedThreadPool(2);
-
     private final ExecutorService imageExecutor = Executors.newSingleThreadExecutor();
+
     private volatile String lastCoverUrl = null;
     private volatile Bitmap lastCoverBitmap = null;
     private volatile String loadingCoverUrl = null;
     private static Bitmap cachedLauncherBitmap = null;
     private Runnable gracefulTeardownRunnable = null;
 
-    private String currentChapterTitle = "";
-    private String currentBookTitle = "";
-    private String currentAuthor = "";
-    private int currentSentenceIndex = 0;
-    private int currentTotalSentences = 0;
+    private volatile String currentStoryId = "";
+    private volatile int currentChapterNumber = 0;
+    private volatile String currentChapterTitle = "";
+    private volatile String currentBookTitle = "";
+    private volatile String currentAuthor = "";
+    private volatile int currentSentenceIndex = 0;
+    private volatile int currentTotalSentences = 0;
 
     public static MediaPlaybackService getInstance() {
         return sInstance;
@@ -175,6 +208,121 @@ public class MediaPlaybackService extends Service {
 
     public static boolean isPlaybackActive() {
         return sIsPlaying || (sInstance != null && sInstance.isForegroundRunning);
+    }
+
+    public String getCurrentStoryId() {
+        return currentStoryId;
+    }
+
+    public int getCurrentChapterNumber() {
+        return currentChapterNumber;
+    }
+
+    public String getCurrentChapterTitle() {
+        return currentChapterTitle;
+    }
+
+    public void setAutoNextChapter(boolean enable) {
+        this.autoNextChapter = enable;
+    }
+
+    public static void saveUpcomingQueueToDisk(Context context, String queueJson) {
+        if (context == null) return;
+        try {
+            File file = new File(context.getFilesDir(), UPCOMING_QUEUE_FILENAME);
+            try (FileOutputStream fos = new FileOutputStream(file)) {
+                byte[] bytes = (queueJson != null ? queueJson : "[]").getBytes(StandardCharsets.UTF_8);
+                fos.write(bytes);
+                fos.flush();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void saveCurrentSentencesToDisk(Context context, String sentencesJson) {
+        if (context == null) return;
+        try {
+            File file = new File(context.getFilesDir(), CURRENT_SENTENCES_FILENAME);
+            try (FileOutputStream fos = new FileOutputStream(file)) {
+                byte[] bytes = (sentencesJson != null ? sentencesJson : "[]").getBytes(StandardCharsets.UTF_8);
+                fos.write(bytes);
+                fos.flush();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private String readCurrentSentencesFromDisk() {
+        try {
+            File file = new File(getFilesDir(), CURRENT_SENTENCES_FILENAME);
+            if (!file.exists()) return "[]";
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "[]";
+        }
+    }
+
+    private String readUpcomingQueueFromDisk() {
+        try {
+            File file = new File(getFilesDir(), UPCOMING_QUEUE_FILENAME);
+            if (!file.exists()) return "[]";
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "[]";
+        }
+    }
+
+    public synchronized void setUpcomingChaptersJson(String queueJson) {
+        upcomingChapters.clear();
+        if (queueJson == null || queueJson.trim().isEmpty()) return;
+        try {
+            JSONArray arr = new JSONArray(queueJson);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                JSONArray sArr = item.optJSONArray("sentences");
+                if (sArr == null || sArr.length() == 0) continue;
+                QueuedChapter qc = new QueuedChapter();
+                qc.storyId = item.optString("storyId", currentStoryId);
+                qc.chapterNumber = item.optInt("chapterNumber", 0);
+                qc.chapterTitle = item.optString("chapterTitle", "");
+                qc.sentences = new ArrayList<>(sArr.length());
+                for (int j = 0; j < sArr.length(); j++) {
+                    qc.sentences.add(sArr.optString(j, ""));
+                }
+                if (qc.chapterNumber > 0 && !qc.sentences.isEmpty()) {
+                    upcomingChapters.add(qc);
+                }
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    private void persistNativeProgressToPrefs() {
+        try {
+            if (currentStoryId == null || currentStoryId.isEmpty() || currentChapterNumber <= 0) return;
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit()
+                .putString("saved_story_id", currentStoryId)
+                .putInt("saved_chapter_number", currentChapterNumber)
+                .putString("saved_chapter_title", currentChapterTitle != null ? currentChapterTitle : "")
+                .putInt("saved_sentence_index", nativeSentenceIndex)
+                .putLong("saved_updated_at", System.currentTimeMillis())
+                .apply();
+        } catch (Throwable ignored) {}
     }
 
     public static void startOrUpdate(
@@ -193,8 +341,6 @@ public class MediaPlaybackService extends Service {
                 return;
             }
 
-            // High performance: if service is already running, update in-memory directly
-            // Avoids ForegroundServiceStartNotAllowedException on Android 12+ from background
             MediaPlaybackService service = sInstance;
             if (service != null) {
                 service.updatePlaybackDirect(
@@ -299,8 +445,6 @@ public class MediaPlaybackService extends Service {
             int bufferSize = (minBufferSize > 0) ? Math.max(minBufferSize, sampleRate * 2) : sampleRate * 2;
             byte[] silentData = new byte[bufferSize];
 
-            // Fill with microscopic inaudible dither (+1, -1 16-bit PCM)
-            // This prevents MediaTek / HiOS DSP silence detection from powering down the DAC bus on screen timeout
             for (int i = 0; i < bufferSize - 1; i += 2) {
                 short sample = (short) ((i % 4 == 0) ? 1 : -1);
                 silentData[i] = (byte) (sample & 0xFF);
@@ -309,7 +453,7 @@ public class MediaPlaybackService extends Service {
 
             AudioAttributes attributes = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build();
 
             AudioFormat format = new AudioFormat.Builder()
@@ -331,7 +475,7 @@ public class MediaPlaybackService extends Service {
                 int frameCount = bufferSize / 2;
                 silentAudioTrack.setLoopPoints(0, frameCount, -1);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    silentAudioTrack.setVolume(0.001f);
+                    silentAudioTrack.setVolume(0.002f);
                 }
                 silentAudioTrack.play();
             } else {
@@ -359,6 +503,65 @@ public class MediaPlaybackService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    public static void startNativeQueueFull(
+        Context context,
+        String storyId,
+        int chapterNumber,
+        String chapterTitle,
+        String bookTitle,
+        String author,
+        String coverUrl,
+        String sentencesJson,
+        int startIndex,
+        float rate,
+        float pitch,
+        String voiceURI,
+        boolean autoNextChapter
+    ) {
+        try {
+            if (context == null) return;
+            MediaPlaybackService service = sInstance;
+            if (service != null) {
+                service.currentStoryId = storyId != null ? storyId : "";
+                service.currentChapterNumber = chapterNumber;
+                service.currentChapterTitle = chapterTitle;
+                service.currentBookTitle = bookTitle;
+                service.currentAuthor = author;
+                service.autoNextChapter = autoNextChapter;
+                service.mainHandler.post(() -> {
+                    service.loadAndStartNativeQueue(sentencesJson, startIndex, rate, pitch, coverUrl, voiceURI);
+                });
+                return;
+            }
+
+            saveCurrentSentencesToDisk(context, sentencesJson);
+
+            Intent intent = new Intent(context, MediaPlaybackService.class);
+            intent.setAction(ACTION_START_NATIVE_QUEUE);
+            intent.putExtra(EXTRA_STORY_ID, storyId != null ? storyId : "");
+            intent.putExtra(EXTRA_CHAPTER_NUMBER, chapterNumber);
+            intent.putExtra(EXTRA_CHAPTER_TITLE, chapterTitle);
+            intent.putExtra(EXTRA_BOOK_TITLE, bookTitle);
+            intent.putExtra(EXTRA_AUTHOR, author);
+            intent.putExtra(EXTRA_COVER_URL, coverUrl);
+            // Avoid Binder TransactionTooLargeException on huge chapters by falling back to disk file
+            intent.putExtra(EXTRA_SENTENCES_JSON, (sentencesJson != null && sentencesJson.length() <= 90000) ? sentencesJson : "");
+            intent.putExtra(EXTRA_START_INDEX, startIndex);
+            intent.putExtra(EXTRA_RATE, rate);
+            intent.putExtra(EXTRA_PITCH, pitch);
+            intent.putExtra(EXTRA_VOICE_URI, voiceURI);
+            intent.putExtra(EXTRA_AUTO_NEXT_CHAPTER, autoNextChapter);
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(context, intent);
+            } else {
+                context.startService(intent);
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
     public static void startNativeQueue(
         Context context,
         String chapterTitle,
@@ -371,39 +574,7 @@ public class MediaPlaybackService extends Service {
         float pitch,
         String voiceURI
     ) {
-        try {
-            if (context == null) return;
-            MediaPlaybackService service = sInstance;
-            if (service != null) {
-                service.currentChapterTitle = chapterTitle;
-                service.currentBookTitle = bookTitle;
-                service.currentAuthor = author;
-                service.mainHandler.post(() -> {
-                    service.loadAndStartNativeQueue(sentencesJson, startIndex, rate, pitch, coverUrl, voiceURI);
-                });
-                return;
-            }
-
-            Intent intent = new Intent(context, MediaPlaybackService.class);
-            intent.setAction(ACTION_START_NATIVE_QUEUE);
-            intent.putExtra(EXTRA_CHAPTER_TITLE, chapterTitle);
-            intent.putExtra(EXTRA_BOOK_TITLE, bookTitle);
-            intent.putExtra(EXTRA_AUTHOR, author);
-            intent.putExtra(EXTRA_COVER_URL, coverUrl);
-            intent.putExtra(EXTRA_SENTENCES_JSON, sentencesJson);
-            intent.putExtra(EXTRA_START_INDEX, startIndex);
-            intent.putExtra(EXTRA_RATE, rate);
-            intent.putExtra(EXTRA_PITCH, pitch);
-            intent.putExtra(EXTRA_VOICE_URI, voiceURI);
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(context, intent);
-            } else {
-                context.startService(intent);
-            }
-        } catch (Throwable t) {
-            t.printStackTrace();
-        }
+        startNativeQueueFull(context, "", 0, chapterTitle, bookTitle, author, coverUrl, sentencesJson, startIndex, rate, pitch, voiceURI, true);
     }
 
     public static void startNativeQueue(
@@ -495,13 +666,16 @@ public class MediaPlaybackService extends Service {
             playAlongOtherApps = prefs.getBoolean(PREF_PLAY_ALONG, true);
         } catch (Throwable ignored) {}
 
+        // Hydrate any pre-saved upcoming chapters queue from disk
+        setUpcomingChaptersJson(readUpcomingQueueFromDisk());
+
         createNotificationChannel();
         initMediaSession();
         registerMediaReceiver();
+        registerScreenStateReceiver();
         registerAlarmAndCallMonitor();
         initNativeTts();
 
-        // Android 8.0+ contract: guarantee startForeground is called immediately
         try {
             Notification initNotification = buildNotification(
                 "Chill Reader",
@@ -529,7 +703,7 @@ public class MediaPlaybackService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
 
         String action = intent.getAction();
@@ -545,9 +719,13 @@ public class MediaPlaybackService extends Service {
         }
 
         if (ACTION_START_NATIVE_QUEUE.equals(action)) {
+            currentStoryId = intent.getStringExtra(EXTRA_STORY_ID);
+            if (currentStoryId == null) currentStoryId = "";
+            currentChapterNumber = intent.getIntExtra(EXTRA_CHAPTER_NUMBER, 0);
             currentChapterTitle = intent.getStringExtra(EXTRA_CHAPTER_TITLE);
             currentBookTitle = intent.getStringExtra(EXTRA_BOOK_TITLE);
             currentAuthor = intent.getStringExtra(EXTRA_AUTHOR);
+            autoNextChapter = intent.getBooleanExtra(EXTRA_AUTO_NEXT_CHAPTER, true);
             String coverUrl = intent.getStringExtra(EXTRA_COVER_URL);
             String sentencesJson = intent.getStringExtra(EXTRA_SENTENCES_JSON);
             int startIndex = intent.getIntExtra(EXTRA_START_INDEX, 0);
@@ -560,9 +738,7 @@ public class MediaPlaybackService extends Service {
         }
 
         if (ACTION_UPDATE_PLAYBACK.equals(action)) {
-            // Web / Online audio update
             if (isNativeTtsMode) {
-                // If currently running in native offline TTS mode, DO NOT override or cancel native queue!
                 return START_STICKY;
             }
             isNativeTtsMode = false;
@@ -587,26 +763,67 @@ public class MediaPlaybackService extends Service {
             return START_STICKY;
         }
 
-        return START_NOT_STICKY;
+        return START_STICKY;
+    }
+
+    private void registerScreenStateReceiver() {
+        if (isScreenReceiverRegistered) return;
+        screenStateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent != null ? intent.getAction() : null;
+                if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    if (sIsPlaying && isNativeTtsMode) {
+                        // Immediately reinforce CPU WakeLock, silent carrier, and MediaSession active flag
+                        acquireLocks();
+                        startSilentNativeAudio();
+                        if (mediaSession != null) {
+                            try { mediaSession.setActive(true); } catch (Throwable ignored) {}
+                        }
+                        // Guard against OEM display-off audio glitch: verify MediaPlayer is still actively playing 450ms later
+                        mainHandler.postDelayed(() -> {
+                            if (!sIsPlaying || !isNativeTtsMode) return;
+                            try {
+                                if (activeMediaPlayer != null && isMediaPlayerPrepared && !activeMediaPlayer.isPlaying()) {
+                                    activeMediaPlayer.start();
+                                }
+                            } catch (Throwable ignored) {}
+                        }, 450);
+                    }
+                } else if (Intent.ACTION_USER_PRESENT.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)) {
+                    if (isNativeTtsMode) {
+                        MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.syncNativePlaybackIndex && window.ttsEngine.syncNativePlaybackIndex()");
+                    }
+                }
+            }
+        };
+
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenStateReceiver, filter);
+            }
+            isScreenReceiverRegistered = true;
+        } catch (Throwable ignored) {}
     }
 
     private void createNotificationChannel() {
         try {
             notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && notificationManager != null) {
-                try {
-                    notificationManager.deleteNotificationChannel("chill_reader_playback_channel");
-                    notificationManager.deleteNotificationChannel("chill_reader_playback_channel_v2");
-                } catch (Throwable ignored) {}
-
                 NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
                     "Trình phát âm thanh Chill Reader",
-                    NotificationManager.IMPORTANCE_DEFAULT
+                    NotificationManager.IMPORTANCE_LOW
                 );
                 channel.setDescription("Điều khiển âm thanh Chill Reader trên màn hình khóa và thanh thông báo");
                 channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                channel.setShowBadge(true);
+                channel.setShowBadge(false);
                 channel.setSound(null, null);
                 channel.enableVibration(false);
                 notificationManager.createNotificationChannel(channel);
@@ -742,18 +959,11 @@ public class MediaPlaybackService extends Service {
         isReceiverRegistered = true;
     }
 
-    /**
-     * High-Priority Audio Monitoring:
-     * Guarantees alarms (Google Clock, Samsung Clock, Xiaomi Clock), incoming calls (Cellular),
-     * and VoIP communication apps (Zalo, Instagram, Messenger, WhatsApp) immediately pause
-     * Chill Reader so alarms and calls are never missed or drowned out.
-     */
     private void registerAlarmAndCallMonitor() {
         if (audioManager == null) {
             audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         }
 
-        // BroadcastReceiver for Clock / Alarm Alerts (Samsung, Google, Xiaomi, Oppo, Vivo, Asus, AOSP Clocks)
         if (!isAlarmReceiverRegistered) {
             alarmAlertReceiver = new BroadcastReceiver() {
                 @Override
@@ -762,7 +972,6 @@ public class MediaPlaybackService extends Service {
                     if (action == null) return;
 
                     if (action.contains("ALARM_ALERT") || action.contains("alarm_alert")) {
-                        // Alarm started ringing! Pause reading immediately so user wakes up!
                         if (sIsPlaying) {
                             if (isNativeTtsMode) {
                                 pauseNativeTts(true);
@@ -772,7 +981,6 @@ public class MediaPlaybackService extends Service {
                             }
                         }
                     } else if (action.contains("ALARM_DISMISSED") || action.contains("ALARM_DONE") || action.contains("ALARM_SNOOZE") || action.contains("ALARM_STOP") || action.contains("DISMISS")) {
-                        // Alarm dismissed or snoozed
                         if (pausedBySystem && !sIsPlaying) {
                             pausedBySystem = false;
                             if (isNativeTtsMode) {
@@ -825,8 +1033,8 @@ public class MediaPlaybackService extends Service {
             }
             if (audioManager != null) {
                 int mode = audioManager.getMode();
-                return mode == AudioManager.MODE_IN_CALL || 
-                       mode == AudioManager.MODE_IN_COMMUNICATION || 
+                return mode == AudioManager.MODE_IN_CALL ||
+                       mode == AudioManager.MODE_IN_COMMUNICATION ||
                        mode == AudioManager.MODE_RINGTONE;
             }
         } catch (Throwable ignored) {}
@@ -848,13 +1056,11 @@ public class MediaPlaybackService extends Service {
             Intent intent = new Intent("android.intent.action.TTS_SERVICE");
             List<android.content.pm.ResolveInfo> resolveInfos = pm.queryIntentServices(intent, 0);
             if (resolveInfos != null && !resolveInfos.isEmpty()) {
-                // Priority 1: Google Speech Services (best Vietnamese TTS voice pack support)
                 for (android.content.pm.ResolveInfo ri : resolveInfos) {
                     if (ri.serviceInfo != null && "com.google.android.tts".equalsIgnoreCase(ri.serviceInfo.packageName)) {
                         return "com.google.android.tts";
                     }
                 }
-                // Priority 2: Samsung TTS
                 for (android.content.pm.ResolveInfo ri : resolveInfos) {
                     if (ri.serviceInfo != null && "com.samsung.SMT".equalsIgnoreCase(ri.serviceInfo.packageName)) {
                         return "com.samsung.SMT";
@@ -871,6 +1077,18 @@ public class MediaPlaybackService extends Service {
         return lower.startsWith("edge:") || lower.startsWith("google:");
     }
 
+    private boolean isFemaleVoiceCandidate(Voice v) {
+        if (v == null || v.getName() == null) return true;
+        String lower = v.getName().toLowerCase(Locale.US)
+            .replace("vietnamese", "")
+            .replace("vietnam", "")
+            .replace("vi-vn", "");
+        if (lower.contains("vid") || lower.contains("vic") || lower.contains("male") || lower.contains("nam")) {
+            return false;
+        }
+        return true;
+    }
+
     private void applySelectedVoice() {
         if (nativeTts == null || !isNativeTtsReady) return;
         try {
@@ -883,14 +1101,14 @@ public class MediaPlaybackService extends Service {
                 } catch (Throwable ignored) {}
 
                 if (selectedVoiceName != null && !selectedVoiceName.trim().isEmpty()) {
-                    String cleanVoiceName = selectedVoiceName.startsWith("native:") 
-                        ? selectedVoiceName.substring(7) 
+                    String cleanVoiceName = selectedVoiceName.startsWith("native:")
+                        ? selectedVoiceName.substring(7)
                         : selectedVoiceName;
-                    
+
                     if (!cleanVoiceName.isEmpty() && !"android".equalsIgnoreCase(cleanVoiceName)) {
                         if (voices != null) {
                             for (Voice v : voices) {
-                                if (v != null && (cleanVoiceName.equalsIgnoreCase(v.getName()) || 
+                                if (v != null && (cleanVoiceName.equalsIgnoreCase(v.getName()) ||
                                                   cleanVoiceName.equalsIgnoreCase(v.getLocale().toLanguageTag()))) {
                                     if (isOffline && v.isNetworkConnectionRequired()) {
                                         continue;
@@ -904,35 +1122,34 @@ public class MediaPlaybackService extends Service {
                     }
                 }
 
-                // If user selected "native:android", or requested voice wasn't found or requires network while offline:
-                // ALWAYS prioritize an OFFLINE voice (!isNetworkConnectionRequired()) for Vietnamese!
+                // Prioritize Offline Female Vietnamese voice first!
                 if (!voiceSet && voices != null) {
-                    Voice bestOfflineVoice = null;
-                    Voice fallbackNetworkVoice = null;
+                    Voice bestFemaleOffline = null;
+                    Voice anyOffline = null;
+                    Voice fallbackNetwork = null;
                     for (Voice v : voices) {
                         if (v == null || v.getLocale() == null) continue;
                         String lang = v.getLocale().getLanguage();
                         String tag = v.getLocale().toLanguageTag();
                         if ("vi".equalsIgnoreCase(lang) || (tag != null && tag.toLowerCase(Locale.US).startsWith("vi"))) {
                             if (!v.isNetworkConnectionRequired()) {
-                                bestOfflineVoice = v;
-                                break;
-                            } else if (fallbackNetworkVoice == null && !isOffline) {
-                                fallbackNetworkVoice = v;
+                                if (anyOffline == null) anyOffline = v;
+                                if (bestFemaleOffline == null && isFemaleVoiceCandidate(v)) {
+                                    bestFemaleOffline = v;
+                                }
+                            } else if (fallbackNetwork == null && !isOffline) {
+                                fallbackNetwork = v;
                             }
                         }
                     }
-                    if (bestOfflineVoice != null) {
-                        nativeTts.setVoice(bestOfflineVoice);
-                        voiceSet = true;
-                    } else if (fallbackNetworkVoice != null) {
-                        nativeTts.setVoice(fallbackNetworkVoice);
+                    Voice chosen = bestFemaleOffline != null ? bestFemaleOffline : (anyOffline != null ? anyOffline : fallbackNetwork);
+                    if (chosen != null) {
+                        nativeTts.setVoice(chosen);
                         voiceSet = true;
                     }
                 }
             }
 
-            // Fallback default Vietnamese locale
             if (!voiceSet) {
                 int result = nativeTts.setLanguage(new Locale("vi", "VN"));
                 if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -990,6 +1207,9 @@ public class MediaPlaybackService extends Service {
                         nativeTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                             @Override
                             public void onStart(String utteranceId) {
+                                if (utteranceId != null && utteranceId.startsWith("synth_")) {
+                                    return;
+                                }
                                 nativeConsecutiveErrors = 0;
                                 getPlaybackHandler().post(() -> {
                                     MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeSentenceIndex && window.ttsEngine.onNativeSentenceIndex(" + nativeSentenceIndex + ")");
@@ -998,11 +1218,14 @@ public class MediaPlaybackService extends Service {
 
                             @Override
                             public void onDone(String utteranceId) {
+                                if (utteranceId != null && utteranceId.startsWith("synth_")) {
+                                    SynthDoneCallback cb = pendingSynthCallbacks.remove(utteranceId);
+                                    if (cb != null) cb.onComplete(true);
+                                    return;
+                                }
                                 getPlaybackHandler().post(() -> {
                                     if (utteranceId != null && currentSpeakingUtteranceId != null && !utteranceId.equals(currentSpeakingUtteranceId)) {
-                                        if (utteranceId.startsWith("utt_") || utteranceId.startsWith("fallback_")) {
-                                            return;
-                                        }
+                                        return;
                                     }
                                     cancelTtsWatchdog();
                                     nativeConsecutiveErrors = 0;
@@ -1014,6 +1237,11 @@ public class MediaPlaybackService extends Service {
 
                             @Override
                             public void onError(String utteranceId) {
+                                if (utteranceId != null && utteranceId.startsWith("synth_")) {
+                                    SynthDoneCallback cb = pendingSynthCallbacks.remove(utteranceId);
+                                    if (cb != null) cb.onComplete(false);
+                                    return;
+                                }
                                 getPlaybackHandler().post(() -> {
                                     cancelTtsWatchdog();
                                     if (!isNativeTtsMode || !sIsPlaying) return;
@@ -1023,14 +1251,31 @@ public class MediaPlaybackService extends Service {
                             }
 
                             @Override
+                            public void onError(String utteranceId, int errorCode) {
+                                onError(utteranceId);
+                            }
+
+                            @Override
                             public void onStop(String utteranceId, boolean interrupted) {
+                                if (utteranceId != null && utteranceId.startsWith("synth_")) {
+                                    SynthDoneCallback cb = pendingSynthCallbacks.remove(utteranceId);
+                                    if (cb != null) cb.onComplete(false);
+                                    return;
+                                }
                                 getPlaybackHandler().post(() -> {
                                     if (utteranceId != null && currentSpeakingUtteranceId != null && !utteranceId.equals(currentSpeakingUtteranceId)) {
                                         return;
                                     }
                                     cancelTtsWatchdog();
-                                    // onStop is called when utterance is stopped by pause or QUEUE_FLUSH.
-                                    // Never auto-replay here to prevent stuttering/looping audio.
+                                    // CRITICAL FIX: If onStop was NOT triggered intentionally by user pause/stop/jump,
+                                    // the OS interrupted the TTS engine during screen-lock! Auto-resume in 250ms!
+                                    if (!intentionalNativeStop && isNativeTtsMode && sIsPlaying) {
+                                        getPlaybackHandler().postDelayed(() -> {
+                                            if (isNativeTtsMode && sIsPlaying) {
+                                                playCurrentNativeSentence();
+                                            }
+                                        }, 250);
+                                    }
                                 });
                             }
                         });
@@ -1040,7 +1285,6 @@ public class MediaPlaybackService extends Service {
                         }
                     } else {
                         isNativeTtsReady = false;
-                        // If specific engine failed to init, try system default
                         if (bestEngine != null) {
                             try {
                                 nativeTts = new TextToSpeech(getApplicationContext(), this);
@@ -1064,10 +1308,15 @@ public class MediaPlaybackService extends Service {
     private void loadAndStartNativeQueue(String sentencesJson, int startIndex, float rate, float pitch, String coverUrl, String voiceURI) {
         try {
             cancelGracefulTeardown();
+            intentionalNativeStop = true;
+            currentPlaybackToken++;
             selectedVoiceName = voiceURI != null ? voiceURI : "";
             nativeSentences.clear();
-            if (sentencesJson != null && !sentencesJson.trim().isEmpty()) {
-                JSONArray arr = new JSONArray(sentencesJson);
+            String effectiveSentencesJson = (sentencesJson != null && !sentencesJson.trim().isEmpty())
+                ? sentencesJson
+                : readCurrentSentencesFromDisk();
+            if (effectiveSentencesJson != null && !effectiveSentencesJson.trim().isEmpty()) {
+                JSONArray arr = new JSONArray(effectiveSentencesJson);
                 for (int i = 0; i < arr.length(); i++) {
                     nativeSentences.add(arr.getString(i));
                 }
@@ -1083,31 +1332,26 @@ public class MediaPlaybackService extends Service {
             startSilentNativeAudio();
             acquireLocks();
 
-            if (onlinePlayer != null) {
-                try { onlinePlayer.reset(); } catch (Throwable ignored) {}
+            if (activeMediaPlayer != null) {
+                isMediaPlayerPrepared = false;
+                try { activeMediaPlayer.reset(); } catch (Throwable ignored) {}
             }
             if (nativeTts != null) {
                 try { nativeTts.stop(); } catch (Throwable ignored) {}
             }
 
+            cleanOldWavCacheAsync();
+            renderNotificationAndForeground(true, coverUrl);
+
             if (isOnlineVoice(selectedVoiceName)) {
-                if (nativeTts != null) {
-                    try { nativeTts.stop(); } catch (Throwable ignored) {}
-                }
                 cleanOldTtsCache();
-                renderNotificationAndForeground(true, coverUrl);
                 playCurrentNativeSentence();
             } else {
-                if (onlinePlayer != null) {
-                    try { onlinePlayer.reset(); } catch (Throwable ignored) {}
-                }
                 if (isNativeTtsReady && nativeTts != null) {
                     applySelectedVoice();
-                    renderNotificationAndForeground(true, coverUrl);
                     playCurrentNativeSentence();
                 } else {
                     initNativeTts();
-                    renderNotificationAndForeground(true, coverUrl);
                 }
             }
         } catch (Throwable t) {
@@ -1118,7 +1362,7 @@ public class MediaPlaybackService extends Service {
     private String md5(String s) {
         try {
             MessageDigest digest = MessageDigest.getInstance("MD5");
-            digest.update(s.getBytes("UTF-8"));
+            digest.update(s.getBytes(StandardCharsets.UTF_8));
             byte[] messageDigest = digest.digest();
             StringBuilder hexString = new StringBuilder();
             for (byte b : messageDigest) {
@@ -1144,6 +1388,125 @@ public class MediaPlaybackService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private File getOfflineWavFile(String sentence) {
+        File wavDir = new File(getCacheDir(), "tts_wav_cache");
+        if (!wavDir.exists()) {
+            wavDir.mkdirs();
+        }
+        String voiceKey = (selectedVoiceName != null && !selectedVoiceName.isEmpty()) ? selectedVoiceName : "native:android";
+        String key = voiceKey + "_" + nativeRate + "_" + nativePitch + "_" + sentence;
+        return new File(wavDir, "wav_" + md5(key) + ".wav");
+    }
+
+    private void cleanOldWavCacheAsync() {
+        prefetchExecutor.submit(() -> {
+            try {
+                File wavDir = new File(getCacheDir(), "tts_wav_cache");
+                if (!wavDir.exists() || !wavDir.isDirectory()) return;
+                File[] files = wavDir.listFiles();
+                if (files == null || files.length == 0) return;
+
+                long now = System.currentTimeMillis();
+                long maxAge = 6L * 60L * 60L * 1000L; // 6 hours
+                long totalSize = 0;
+
+                for (File f : files) {
+                    if (now - f.lastModified() > maxAge) {
+                        f.delete();
+                    } else {
+                        totalSize += f.length();
+                    }
+                }
+
+                if (totalSize > 45L * 1024L * 1024L) {
+                    java.util.Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                    for (File f : files) {
+                        if (f.exists()) {
+                            long len = f.length();
+                            if (f.delete()) {
+                                totalSize -= len;
+                                if (totalSize < 20L * 1024L * 1024L) break;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    /**
+     * Synthesize an offline TTS sentence into a local PCM WAV file so our Foreground Service's
+     * own MediaPlayer (holding PARTIAL_WAKE_LOCK) plays the audio stream directly!
+     */
+    private void synthesizeSentenceToWavAsync(final String sentence, final File targetWav, final SynthDoneCallback callback) {
+        if (targetWav.exists() && targetWav.length() > 256) {
+            callback.onComplete(true);
+            return;
+        }
+        if (nativeTts == null || !isNativeTtsReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            callback.onComplete(false);
+            return;
+        }
+
+        try {
+            applySelectedVoice();
+            nativeTts.setSpeechRate(nativeRate);
+            nativeTts.setPitch(nativePitch);
+
+            final File tempWav = new File(targetWav.getParentFile(), targetWav.getName() + ".tmp_" + System.nanoTime());
+            final String synthId = "synth_" + System.nanoTime() + "_" + Math.abs(sentence.hashCode());
+
+            final Runnable timeoutGuard = () -> {
+                SynthDoneCallback pending = pendingSynthCallbacks.remove(synthId);
+                if (pending != null) {
+                    if (tempWav.exists()) tempWav.delete();
+                    pending.onComplete(false);
+                }
+            };
+            getPlaybackHandler().postDelayed(timeoutGuard, 6500L);
+
+            pendingSynthCallbacks.put(synthId, (ok) -> {
+                getPlaybackHandler().removeCallbacks(timeoutGuard);
+                if (ok && tempWav.exists() && tempWav.length() > 256) {
+                    if (targetWav.exists()) targetWav.delete();
+                    boolean renamed = tempWav.renameTo(targetWav);
+                    callback.onComplete(renamed && targetWav.exists());
+                } else {
+                    if (tempWav.exists()) tempWav.delete();
+                    callback.onComplete(false);
+                }
+            });
+
+            Bundle params = new Bundle();
+            int res = nativeTts.synthesizeToFile(sentence, params, tempWav, synthId);
+            if (res != TextToSpeech.SUCCESS) {
+                getPlaybackHandler().removeCallbacks(timeoutGuard);
+                pendingSynthCallbacks.remove(synthId);
+                if (tempWav.exists()) tempWav.delete();
+                callback.onComplete(false);
+            }
+        } catch (Throwable t) {
+            callback.onComplete(false);
+        }
+    }
+
+    private void preSynthesizeOfflineSentence(final int index) {
+        if (index < 0 || index >= nativeSentences.size()) return;
+        final String sentence = nativeSentences.get(index);
+        if (!hasReadableText(sentence)) return;
+        final File wavFile = getOfflineWavFile(sentence);
+        if (wavFile.exists() && wavFile.length() > 256) return;
+
+        final String key = wavFile.getName();
+        if (!activePreSynthKeys.add(key)) return;
+
+        getPlaybackHandler().post(() -> {
+            synthesizeSentenceToWavAsync(sentence, wavFile, (ok) -> {
+                activePreSynthKeys.remove(key);
+            });
+        });
+    }
+
     private File getCacheFileForSentence(String voice, float rate, float pitch, String text) {
         File cacheDir = new File(getCacheDir(), "tts_cache");
         if (!cacheDir.exists()) {
@@ -1151,15 +1514,12 @@ public class MediaPlaybackService extends Service {
         }
         String cleanVoice = (voice != null && !voice.isEmpty()) ? voice : "edge:vi-VN-NamMinhNeural";
 
-        // 1. Exact match with voice, rate, pitch
         File f1 = new File(cacheDir, "sent_" + md5(cleanVoice + "_" + rate + "_" + pitch + "_" + text) + ".mp3");
         if (f1.exists() && f1.length() > 512) return f1;
 
-        // 2. Normalized match (1.0 rate & pitch) so audio downloaded at normal speed plays at any rate
         File f2 = new File(cacheDir, "sent_" + md5(cleanVoice + "_1.0_1.0_" + text) + ".mp3");
         if (f2.exists() && f2.length() > 512) return f2;
 
-        // 3. Text fallback match (any pre-downloaded sentence)
         if (text != null && !text.trim().isEmpty()) {
             File f3 = new File(cacheDir, "sent_txt_" + md5(text.trim()) + ".mp3");
             if (f3.exists() && f3.length() > 512) return f3;
@@ -1177,7 +1537,7 @@ public class MediaPlaybackService extends Service {
                 if (files == null || files.length == 0) return;
 
                 long now = System.currentTimeMillis();
-                long maxAge = 2L * 24L * 60L * 60L * 1000L; // 2 days
+                long maxAge = 2L * 24L * 60L * 60L * 1000L;
                 long totalSize = 0;
 
                 for (File f : files) {
@@ -1219,7 +1579,7 @@ public class MediaPlaybackService extends Service {
                 String cleanVoice = (voice != null && !voice.isEmpty()) ? voice : "edge:vi-VN-NamMinhNeural";
                 float serverRate = cleanVoice.startsWith("google") ? 1.0f : Math.min(2.0f, Math.max(0.5f, rate));
 
-                String urlStr = "https://chill-reader.vercel.app/api/tts?voice=" 
+                String urlStr = "https://chill-reader.vercel.app/api/tts?voice="
                     + URLEncoder.encode(cleanVoice, "UTF-8")
                     + "&rate=" + serverRate
                     + "&pitch=" + pitch
@@ -1291,6 +1651,70 @@ public class MediaPlaybackService extends Service {
         });
     }
 
+    /**
+     * Autonomous Java Chapter Transition when screen is OFF and WebView is sleeping!
+     */
+    private synchronized boolean tryAdvanceFromJavaUpcomingQueue() {
+        if (!autoNextChapter || upcomingChapters.isEmpty()) {
+            return false;
+        }
+
+        QueuedChapter nextCh = null;
+        int chosenIdx = -1;
+        for (int i = 0; i < upcomingChapters.size(); i++) {
+            QueuedChapter cand = upcomingChapters.get(i);
+            if (currentChapterNumber <= 0 || cand.chapterNumber > currentChapterNumber) {
+                nextCh = cand;
+                chosenIdx = i;
+                break;
+            }
+        }
+
+        if (nextCh == null) {
+            return false;
+        }
+
+        // Remove consumed chapters up to chosenIdx
+        for (int i = 0; i <= chosenIdx; i++) {
+            upcomingChapters.remove(0);
+        }
+
+        currentStoryId = nextCh.storyId != null && !nextCh.storyId.isEmpty() ? nextCh.storyId : currentStoryId;
+        currentChapterNumber = nextCh.chapterNumber;
+        currentChapterTitle = nextCh.chapterTitle;
+        nativeSentences.clear();
+        nativeSentences.addAll(nextCh.sentences);
+        nativeSentenceIndex = 0;
+        currentSentenceIndex = 0;
+        currentTotalSentences = nativeSentences.size();
+        persistNativeProgressToPrefs();
+
+        mainHandler.post(() -> {
+            renderNotificationAndForeground(true, lastCoverUrl);
+            String safeTitle = (currentChapterTitle != null ? currentChapterTitle : "")
+                .replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", " ")
+                .replace("\r", " ");
+            MainActivity.sendCommand(
+                "window.ttsEngine && window.ttsEngine.onNativeAutoAdvancedChapter && window.ttsEngine.onNativeAutoAdvancedChapter("
+                + currentChapterNumber + ", '" + safeTitle + "')"
+            );
+        });
+
+        playCurrentNativeSentence();
+        return true;
+    }
+
+    private void handleEndOfCurrentChapter() {
+        cancelTtsWatchdog();
+        if (tryAdvanceFromJavaUpcomingQueue()) {
+            return;
+        }
+        scheduleGracefulTeardown();
+        MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeChapterComplete && window.ttsEngine.onNativeChapterComplete()");
+    }
+
     private void playCurrentOnlineSentence() {
         cancelTtsWatchdog();
         if (!isNativeTtsMode || !sIsPlaying) return;
@@ -1300,16 +1724,154 @@ public class MediaPlaybackService extends Service {
         }
 
         if (nativeSentenceIndex >= nativeSentences.size()) {
-            cancelTtsWatchdog();
-            scheduleGracefulTeardown();
-            MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeChapterComplete && window.ttsEngine.onNativeChapterComplete()");
+            handleEndOfCurrentChapter();
             return;
         }
 
         currentSentenceIndex = nativeSentenceIndex;
         currentTotalSentences = nativeSentences.size();
+        persistNativeProgressToPrefs();
         acquireLocks();
 
+        final int token = ++currentPlaybackToken;
+        final int targetIndex = nativeSentenceIndex;
+        final String rawSentence = nativeSentences.get(targetIndex);
+
+        MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeSentenceIndex && window.ttsEngine.onNativeSentenceIndex(" + targetIndex + ")");
+
+        final File cacheFile = getCacheFileForSentence(selectedVoiceName, nativeRate, nativePitch, rawSentence);
+
+        if (cacheFile.exists() && cacheFile.length() > 512) {
+            playAudioFile(cacheFile, token, targetIndex, false);
+            return;
+        }
+
+        if (!isNetworkConnected()) {
+            playOfflineSynthesizedOrDirect(rawSentence, targetIndex, token);
+            return;
+        }
+
+        onlineTtsExecutor.submit(() -> {
+            if (token != currentPlaybackToken || !isNativeTtsMode || !sIsPlaying) return;
+            boolean ok = downloadSentenceAudio(selectedVoiceName, nativeRate, nativePitch, rawSentence, cacheFile);
+            if (token != currentPlaybackToken || !isNativeTtsMode || !sIsPlaying) return;
+
+            if (ok && cacheFile.exists() && cacheFile.length() > 512) {
+                playAudioFile(cacheFile, token, targetIndex, false);
+            } else {
+                playOfflineSynthesizedOrDirect(rawSentence, targetIndex, token);
+            }
+        });
+    }
+
+    private void playAudioFile(final File file, final int token, final int index, final boolean isOfflineSynthesizedWav) {
+        mainHandler.post(() -> {
+            if (token != currentPlaybackToken || !isNativeTtsMode || !sIsPlaying) return;
+            try {
+                isMediaPlayerPrepared = false;
+                if (activeMediaPlayer != null) {
+                    try {
+                        activeMediaPlayer.reset();
+                    } catch (Throwable ignored) {}
+                } else {
+                    activeMediaPlayer = new MediaPlayer();
+                }
+
+                // Kernel-level WakeLock directly attached to MediaPlayer so CPU & DSP never sleep mid-sentence!
+                try {
+                    activeMediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+                } catch (Throwable ignored) {}
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    AudioAttributes aa = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build();
+                    activeMediaPlayer.setAudioAttributes(aa);
+                } else {
+                    activeMediaPlayer.setAudioStreamType(AudioManager.STREAM_MUSIC);
+                }
+
+                activeMediaPlayer.setDataSource(file.getAbsolutePath());
+
+                activeMediaPlayer.setOnCompletionListener(mp -> {
+                    mainHandler.post(() -> {
+                        if (token != currentPlaybackToken || !isNativeTtsMode || !sIsPlaying) return;
+                        cancelTtsWatchdog();
+                        nativeConsecutiveErrors = 0;
+                        nativeSentenceIndex++;
+                        playCurrentNativeSentence();
+                    });
+                });
+
+                activeMediaPlayer.setOnErrorListener((mp, what, extra) -> {
+                    mainHandler.post(() -> {
+                        if (token != currentPlaybackToken || !isNativeTtsMode || !sIsPlaying) return;
+                        cancelTtsWatchdog();
+                        if (isOfflineSynthesizedWav && index < nativeSentences.size()) {
+                            // Delete corrupted WAV and speak directly so user never misses a sentence
+                            try { file.delete(); } catch (Throwable ignored) {}
+                            speakNativeSentenceDirect(nativeSentences.get(index), index);
+                        } else {
+                            nativeSentenceIndex++;
+                            playCurrentNativeSentence();
+                        }
+                    });
+                    return true;
+                });
+
+                activeMediaPlayer.prepare();
+                isMediaPlayerPrepared = true;
+
+                // Offline WAV already has nativeRate baked in by synthesizeToFile; only adjust online MP3 speed if needed
+                if (!isOfflineSynthesizedWav && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    try {
+                        float targetSpeed = 1.0f;
+                        if (selectedVoiceName.startsWith("google")) {
+                            targetSpeed = Math.max(0.5f, Math.min(3.0f, nativeRate));
+                        } else if (nativeRate > 2.0f) {
+                            targetSpeed = nativeRate / 2.0f;
+                        }
+                        if (Math.abs(targetSpeed - 1.0f) > 0.02f) {
+                            PlaybackParams params = activeMediaPlayer.getPlaybackParams();
+                            params.setSpeed(targetSpeed);
+                            activeMediaPlayer.setPlaybackParams(params);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                activeMediaPlayer.start();
+                updateMediaSessionPlayingPosition(index);
+
+                int duration = activeMediaPlayer.getDuration();
+                long timeoutMs = duration > 0 ? (duration + 7000L) : 18000L;
+                scheduleTtsWatchdog(index, timeoutMs);
+
+                if (isOfflineSynthesizedWav) {
+                    preSynthesizeOfflineSentence(index + 1);
+                    preSynthesizeOfflineSentence(index + 2);
+                } else {
+                    prefetchOnlineSentence(index + 1);
+                    prefetchOnlineSentence(index + 2);
+                }
+
+            } catch (Throwable t) {
+                t.printStackTrace();
+                mainHandler.postDelayed(() -> {
+                    if (token == currentPlaybackToken && isNativeTtsMode && sIsPlaying) {
+                        if (isOfflineSynthesizedWav && index < nativeSentences.size()) {
+                            speakNativeSentenceDirect(nativeSentences.get(index), index);
+                        } else {
+                            nativeSentenceIndex++;
+                            playCurrentNativeSentence();
+                        }
+                    }
+                }, 250);
+            }
+        });
+    }
+
+    private void updateMediaSessionPlayingPosition(int index) {
         if (!isForegroundRunning) {
             renderNotificationAndForeground(true, lastCoverUrl);
         } else if (mediaSession != null) {
@@ -1325,231 +1887,89 @@ public class MediaPlaybackService extends Service {
                     .setActions(actions)
                     .setState(
                         PlaybackStateCompat.STATE_PLAYING,
-                        (long) currentSentenceIndex * 1000L,
+                        (long) index * 1000L,
                         1.0f
                     )
                     .build();
                 mediaSession.setPlaybackState(state);
             } catch (Throwable ignored) {}
         }
-
-        final int token = ++currentOnlineSentenceToken;
-        final int targetIndex = nativeSentenceIndex;
-        final String rawSentence = nativeSentences.get(targetIndex);
-
-        MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeSentenceIndex && window.ttsEngine.onNativeSentenceIndex(" + targetIndex + ")");
-
-        final File cacheFile = getCacheFileForSentence(selectedVoiceName, nativeRate, nativePitch, rawSentence);
-
-        if (cacheFile.exists() && cacheFile.length() > 512) {
-            playAudioFile(cacheFile, token, targetIndex);
-            return;
-        }
-
-        if (!isNetworkConnected()) {
-            // No network connection: immediately fall back to native offline TTS!
-            speakSentenceWithNativeFallback(rawSentence, targetIndex, token);
-            return;
-        }
-
-        onlineTtsExecutor.submit(() -> {
-            if (token != currentOnlineSentenceToken || !isNativeTtsMode || !sIsPlaying) return;
-            boolean ok = downloadSentenceAudio(selectedVoiceName, nativeRate, nativePitch, rawSentence, cacheFile);
-            if (token != currentOnlineSentenceToken || !isNativeTtsMode || !sIsPlaying) return;
-
-            if (ok && cacheFile.exists() && cacheFile.length() > 512) {
-                playAudioFile(cacheFile, token, targetIndex);
-            } else {
-                // Download failed: seamlessly fall back to native offline TTS so reading never stops!
-                speakSentenceWithNativeFallback(rawSentence, targetIndex, token);
-            }
-        });
-    }
-
-    private void speakSentenceWithNativeFallback(String sentence, int targetIndex, int token) {
-        mainHandler.post(() -> {
-            if (token != currentOnlineSentenceToken || !isNativeTtsMode || !sIsPlaying) return;
-            if (nativeTts == null || !isNativeTtsReady) {
-                initNativeTts();
-                mainHandler.postDelayed(() -> {
-                    if (token == currentOnlineSentenceToken && isNativeTtsMode && sIsPlaying) {
-                        speakSentenceWithNativeFallback(sentence, targetIndex, token);
-                    }
-                }, 350);
-                return;
-            }
-
-            try {
-                applySelectedVoice();
-                nativeTts.setSpeechRate(nativeRate);
-                nativeTts.setPitch(nativePitch);
-
-                final String utteranceId = "fallback_utt_" + System.currentTimeMillis() + "_" + targetIndex;
-                currentSpeakingUtteranceId = utteranceId;
-
-                long estimatedMs = (long) ((sentence.length() / (10.0f * Math.max(0.5f, nativeRate))) * 1000L);
-                long watchdogTimeoutMs = Math.max(8000L, estimatedMs + 10000L);
-
-                int res;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    Bundle params = new Bundle();
-                    params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId);
-                    res = nativeTts.speak(sentence, TextToSpeech.QUEUE_FLUSH, params, utteranceId);
-                } else {
-                    java.util.HashMap<String, String> params = new java.util.HashMap<>();
-                    params.put(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId);
-                    params.put(TextToSpeech.Engine.KEY_PARAM_STREAM, String.valueOf(AudioManager.STREAM_MUSIC));
-                    res = nativeTts.speak(sentence, TextToSpeech.QUEUE_FLUSH, params);
-                }
-
-                if (res == TextToSpeech.SUCCESS) {
-                    scheduleTtsWatchdog(targetIndex, watchdogTimeoutMs);
-                } else {
-                    mainHandler.postDelayed(() -> {
-                        if (token == currentOnlineSentenceToken && isNativeTtsMode && sIsPlaying) {
-                            nativeSentenceIndex++;
-                            playCurrentNativeSentence();
-                        }
-                    }, 400);
-                }
-            } catch (Throwable t) {
-                t.printStackTrace();
-                mainHandler.postDelayed(() -> {
-                    if (token == currentOnlineSentenceToken && isNativeTtsMode && sIsPlaying) {
-                        nativeSentenceIndex++;
-                        playCurrentNativeSentence();
-                    }
-                }, 400);
-            }
-        });
-    }
-
-    private void playAudioFile(final File file, final int token, final int index) {
-        mainHandler.post(() -> {
-            if (token != currentOnlineSentenceToken || !isNativeTtsMode || !sIsPlaying) return;
-            try {
-                if (onlinePlayer != null) {
-                    try {
-                        onlinePlayer.reset();
-                    } catch (Throwable ignored) {}
-                } else {
-                    onlinePlayer = new MediaPlayer();
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    AudioAttributes aa = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build();
-                    onlinePlayer.setAudioAttributes(aa);
-                } else {
-                    onlinePlayer.setAudioStreamType(AudioManager.STREAM_MUSIC);
-                }
-
-                onlinePlayer.setDataSource(file.getAbsolutePath());
-
-                onlinePlayer.setOnCompletionListener(mp -> {
-                    mainHandler.post(() -> {
-                        if (token != currentOnlineSentenceToken || !isNativeTtsMode || !sIsPlaying) return;
-                        cancelTtsWatchdog();
-                        nativeConsecutiveErrors = 0;
-                        nativeSentenceIndex++;
-                        playCurrentNativeSentence();
-                    });
-                });
-
-                onlinePlayer.setOnErrorListener((mp, what, extra) -> {
-                    mainHandler.post(() -> {
-                        if (token != currentOnlineSentenceToken || !isNativeTtsMode || !sIsPlaying) return;
-                        cancelTtsWatchdog();
-                        nativeSentenceIndex++;
-                        playCurrentNativeSentence();
-                    });
-                    return true;
-                });
-
-                onlinePlayer.prepare();
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    try {
-                        float targetSpeed = 1.0f;
-                        if (selectedVoiceName.startsWith("google")) {
-                            targetSpeed = Math.max(0.5f, Math.min(3.0f, nativeRate));
-                        } else if (nativeRate > 2.0f) {
-                            targetSpeed = nativeRate / 2.0f;
-                        }
-                        if (Math.abs(targetSpeed - 1.0f) > 0.02f) {
-                            PlaybackParams params = onlinePlayer.getPlaybackParams();
-                            params.setSpeed(targetSpeed);
-                            onlinePlayer.setPlaybackParams(params);
-                        }
-                    } catch (Throwable ignored) {}
-                }
-
-                onlinePlayer.start();
-
-                int duration = onlinePlayer.getDuration();
-                long timeoutMs = duration > 0 ? (duration + 6000L) : 15000L;
-                scheduleTtsWatchdog(index, timeoutMs);
-
-                prefetchOnlineSentence(index + 1);
-                prefetchOnlineSentence(index + 2);
-
-            } catch (Throwable t) {
-                t.printStackTrace();
-                mainHandler.postDelayed(() -> {
-                    if (token == currentOnlineSentenceToken && isNativeTtsMode && sIsPlaying) {
-                        nativeSentenceIndex++;
-                        playCurrentNativeSentence();
-                    }
-                }, 350);
-            }
-        });
     }
 
     private void playCurrentNativeSentence() {
         cancelTtsWatchdog();
         if (!isNativeTtsMode || !sIsPlaying) return;
 
-        // Skip non-readable / punctuation-only sentences to avoid TTS stall
         while (nativeSentenceIndex < nativeSentences.size() && !hasReadableText(nativeSentences.get(nativeSentenceIndex))) {
             nativeSentenceIndex++;
         }
 
         if (nativeSentenceIndex >= nativeSentences.size()) {
-            cancelTtsWatchdog();
-            scheduleGracefulTeardown();
-            MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeChapterComplete && window.ttsEngine.onNativeChapterComplete()");
+            handleEndOfCurrentChapter();
             return;
         }
 
         final int targetIndex = nativeSentenceIndex;
         final String rawSentence = nativeSentences.get(targetIndex);
+        currentSentenceIndex = targetIndex;
+        currentTotalSentences = nativeSentences.size();
+        persistNativeProgressToPrefs();
+        acquireLocks();
+        startSilentNativeAudio();
 
-        // 1. ALWAYS check disk cache FIRST for pre-downloaded or cached audio!
-        // Works 100% offline regardless of selected voice or network availability!
+        // 1. Check pre-downloaded MP3 cache first
         File cacheFile = getCacheFileForSentence(selectedVoiceName, nativeRate, nativePitch, rawSentence);
         if (cacheFile != null && cacheFile.exists() && cacheFile.length() > 512) {
-            currentSentenceIndex = targetIndex;
-            currentTotalSentences = nativeSentences.size();
-            acquireLocks();
-            if (!isForegroundRunning) {
-                renderNotificationAndForeground(true, lastCoverUrl);
-            }
             MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeSentenceIndex && window.ttsEngine.onNativeSentenceIndex(" + targetIndex + ")");
-            final int token = ++currentOnlineSentenceToken;
-            playAudioFile(cacheFile, token, targetIndex);
+            final int token = ++currentPlaybackToken;
+            playAudioFile(cacheFile, token, targetIndex, false);
             return;
         }
 
-        // 2. If online voice, download & stream or fall back to native TTS
+        // 2. If online voice, stream/cache or fallback offline
         if (isOnlineVoice(selectedVoiceName)) {
             playCurrentOnlineSentence();
             return;
         }
 
-        // 3. Native TTS playback
-        speakNativeSentenceDirect(rawSentence, targetIndex);
+        // 3. Offline voice: Synthesize to local WAV and play via Foreground Service MediaPlayer!
+        final int token = ++currentPlaybackToken;
+        playOfflineSynthesizedOrDirect(rawSentence, targetIndex, token);
+    }
+
+    private void playOfflineSynthesizedOrDirect(final String sentence, final int targetIndex, final int token) {
+        if (!isNativeTtsMode || !sIsPlaying || token != currentPlaybackToken) return;
+
+        if (nativeTts == null || !isNativeTtsReady) {
+            initNativeTts();
+            mainHandler.postDelayed(() -> {
+                if (isNativeTtsMode && sIsPlaying && token == currentPlaybackToken) {
+                    playOfflineSynthesizedOrDirect(sentence, targetIndex, token);
+                }
+            }, 300);
+            return;
+        }
+
+        MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeSentenceIndex && window.ttsEngine.onNativeSentenceIndex(" + targetIndex + ")");
+
+        final File wavFile = getOfflineWavFile(sentence);
+        if (wavFile.exists() && wavFile.length() > 256) {
+            playAudioFile(wavFile, token, targetIndex, true);
+            return;
+        }
+
+        getPlaybackHandler().post(() -> {
+            if (!isNativeTtsMode || !sIsPlaying || token != currentPlaybackToken) return;
+            synthesizeSentenceToWavAsync(sentence, wavFile, (ok) -> {
+                if (!isNativeTtsMode || !sIsPlaying || token != currentPlaybackToken) return;
+                if (ok && wavFile.exists() && wavFile.length() > 256) {
+                    playAudioFile(wavFile, token, targetIndex, true);
+                } else {
+                    // Resilient fallback to direct TTS speak if engine doesn't support file synthesis
+                    speakNativeSentenceDirect(sentence, targetIndex);
+                }
+            });
+        });
     }
 
     private void speakNativeSentenceDirect(final String sentence, final int targetIndex) {
@@ -1568,29 +1988,7 @@ public class MediaPlaybackService extends Service {
         currentSentenceIndex = targetIndex;
         currentTotalSentences = nativeSentences.size();
         acquireLocks();
-
-        if (!isForegroundRunning) {
-            renderNotificationAndForeground(true, lastCoverUrl);
-        } else if (mediaSession != null) {
-            try {
-                long actions = PlaybackStateCompat.ACTION_PLAY |
-                               PlaybackStateCompat.ACTION_PAUSE |
-                               PlaybackStateCompat.ACTION_PLAY_PAUSE |
-                               PlaybackStateCompat.ACTION_SKIP_TO_NEXT |
-                               PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS |
-                               PlaybackStateCompat.ACTION_STOP |
-                               PlaybackStateCompat.ACTION_SEEK_TO;
-                PlaybackStateCompat state = new PlaybackStateCompat.Builder()
-                    .setActions(actions)
-                    .setState(
-                        PlaybackStateCompat.STATE_PLAYING,
-                        (long) currentSentenceIndex * 1000L,
-                        1.0f
-                    )
-                    .build();
-                mediaSession.setPlaybackState(state);
-            } catch (Throwable ignored) {}
-        }
+        updateMediaSessionPlayingPosition(targetIndex);
 
         try {
             applySelectedVoice();
@@ -1599,6 +1997,7 @@ public class MediaPlaybackService extends Service {
 
             final String utteranceId = "utt_" + System.currentTimeMillis() + "_" + targetIndex;
             currentSpeakingUtteranceId = utteranceId;
+            intentionalNativeStop = false;
 
             long estimatedMs = (long) ((sentence.length() / (10.0f * Math.max(0.5f, nativeRate))) * 1000L);
             long watchdogTimeoutMs = Math.max(8000L, estimatedMs + 10000L);
@@ -1636,20 +2035,6 @@ public class MediaPlaybackService extends Service {
             }
         } catch (Throwable t) {
             t.printStackTrace();
-            nativeConsecutiveErrors++;
-            if (nativeConsecutiveErrors >= 5) {
-                sIsPlaying = false;
-                cancelTtsWatchdog();
-                MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeError && window.ttsEngine.onNativeError('TTS_NOT_SUPPORTED')");
-                renderNotificationAndForeground(false, lastCoverUrl);
-                return;
-            }
-            getPlaybackHandler().postDelayed(() -> {
-                if (isNativeTtsMode && sIsPlaying && nativeSentenceIndex == targetIndex) {
-                    nativeSentenceIndex++;
-                    playCurrentNativeSentence();
-                }
-            }, 350);
         }
 
         MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeSentenceIndex && window.ttsEngine.onNativeSentenceIndex(" + targetIndex + ")");
@@ -1690,15 +2075,18 @@ public class MediaPlaybackService extends Service {
     }
 
     public void pauseNativeTts(boolean bySystem) {
+        intentionalNativeStop = true;
         sIsPlaying = false;
         pausedBySystem = bySystem;
         lastPauseTimestamp = System.currentTimeMillis();
+        currentPlaybackToken++;
+        persistNativeProgressToPrefs();
         cancelTtsWatchdog();
         stopSilentNativeAudio();
-        if (onlinePlayer != null) {
+        if (activeMediaPlayer != null) {
             try {
-                if (onlinePlayer.isPlaying()) {
-                    onlinePlayer.pause();
+                if (activeMediaPlayer.isPlaying()) {
+                    activeMediaPlayer.pause();
                 }
             } catch (Throwable ignored) {}
         }
@@ -1719,42 +2107,52 @@ public class MediaPlaybackService extends Service {
         acquireLocks();
         sIsPlaying = true;
 
-        // Smart resume rewind: if paused for >= 20 seconds, rewind 1 sentence to restore context
         long now = System.currentTimeMillis();
+        boolean rewound = false;
         if (lastPauseTimestamp > 0 && (now - lastPauseTimestamp >= 20000L)) {
             if (nativeSentenceIndex > 0) {
                 nativeSentenceIndex = Math.max(0, nativeSentenceIndex - 1);
+                rewound = true;
             }
         }
         lastPauseTimestamp = 0;
 
-        if (isOnlineVoice(selectedVoiceName)) {
-            if (onlinePlayer != null) {
-                try {
-                    onlinePlayer.start();
+        if (!rewound && activeMediaPlayer != null && isMediaPlayerPrepared) {
+            try {
+                int pos = activeMediaPlayer.getCurrentPosition();
+                int dur = activeMediaPlayer.getDuration();
+                if (pos > 0 && dur > 0 && pos < dur - 150) {
+                    final int token = ++currentPlaybackToken;
+                    activeMediaPlayer.start();
+                    scheduleTtsWatchdog(nativeSentenceIndex, (dur - pos) + 7000L);
                     renderNotificationAndForeground(true, lastCoverUrl);
                     MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeStateChange && window.ttsEngine.onNativeStateChange('playing')");
-                    return;
-                } catch (Throwable ignored) {}
-            }
+                    if (token > 0) return;
+                }
+            } catch (Throwable ignored) {}
         }
+
         playCurrentNativeSentence();
+        renderNotificationAndForeground(true, lastCoverUrl);
         MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.onNativeStateChange && window.ttsEngine.onNativeStateChange('playing')");
     }
 
     public void stopNativeTts() {
+        intentionalNativeStop = true;
         cancelGracefulTeardown();
+        persistNativeProgressToPrefs();
         isNativeTtsMode = false;
         sIsPlaying = false;
-        currentOnlineSentenceToken++;
+        currentPlaybackToken++;
         stopSilentNativeAudio();
         cancelTtsWatchdog();
-        if (onlinePlayer != null) {
+        if (activeMediaPlayer != null) {
+            isMediaPlayerPrepared = false;
             try {
-                onlinePlayer.reset();
-                onlinePlayer.release();
+                activeMediaPlayer.reset();
+                activeMediaPlayer.release();
             } catch (Throwable ignored) {}
-            onlinePlayer = null;
+            activeMediaPlayer = null;
         }
         if (nativeTts != null) {
             try {
@@ -1769,21 +2167,29 @@ public class MediaPlaybackService extends Service {
     public void jumpToNativeSentence(int index) {
         if (!isNativeTtsMode || nativeSentences.isEmpty()) return;
         if (index >= nativeSentences.size()) {
-            MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.advanceToNextChapter && window.ttsEngine.advanceToNextChapter()");
+            if (!tryAdvanceFromJavaUpcomingQueue()) {
+                MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.advanceToNextChapter && window.ttsEngine.advanceToNextChapter()");
+            }
             return;
         }
         if (index < 0) {
             MainActivity.sendCommand("window.ttsEngine && window.ttsEngine.advanceToPreviousChapter && window.ttsEngine.advanceToPreviousChapter()");
             return;
         }
+        intentionalNativeStop = true;
         cancelTtsWatchdog();
-        currentOnlineSentenceToken++;
-        if (onlinePlayer != null) {
+        currentPlaybackToken++;
+        if (activeMediaPlayer != null) {
+            isMediaPlayerPrepared = false;
             try {
-                onlinePlayer.reset();
+                activeMediaPlayer.reset();
             } catch (Throwable ignored) {}
         }
+        if (nativeTts != null) {
+            try { nativeTts.stop(); } catch (Throwable ignored) {}
+        }
         nativeSentenceIndex = Math.max(0, Math.min(index, nativeSentences.size() - 1));
+        persistNativeProgressToPrefs();
         if (sIsPlaying) {
             playCurrentNativeSentence();
         } else {
@@ -1819,8 +2225,7 @@ public class MediaPlaybackService extends Service {
                 audioFocusChangeListener = focusChange -> {
                     switch (focusChange) {
                         case AudioManager.AUDIOFOCUS_LOSS:
-                            boolean callActivePermanent = isHighPriorityAudioActive();
-                            if (callActivePermanent) {
+                            if (isHighPriorityAudioActive()) {
                                 if (sIsPlaying) {
                                     if (isNativeTtsMode) {
                                         pauseNativeTts(true);
@@ -1833,7 +2238,6 @@ public class MediaPlaybackService extends Service {
                             }
 
                             if (playAlongOtherApps) {
-                                // Concurrent playback enabled: ignore focus changes from system lock sounds, keyboards, or other media
                                 break;
                             }
 
@@ -1852,8 +2256,6 @@ public class MediaPlaybackService extends Service {
                                 }
                             } catch (Throwable ignored) {}
 
-                            // If screen is OFF or locked, audio focus loss is caused by keyguard/lockscreen transition, NOT a call.
-                            // Never pause when screen is off or keyguard is locked!
                             if (!isInteractive || isLocked) {
                                 break;
                             }
@@ -1869,8 +2271,6 @@ public class MediaPlaybackService extends Service {
                             break;
 
                         case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-                            // ONLY pause on transient audio focus loss if there is an active incoming call or ongoing call.
-                            // NEVER pause on screen lock sounds, notification chimes, or keyboard clicks!
                             if (isHighPriorityAudioActive()) {
                                 if (sIsPlaying) {
                                     if (isNativeTtsMode) {
@@ -1900,11 +2300,12 @@ public class MediaPlaybackService extends Service {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 AudioAttributes playbackAttributes = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build();
                 audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(playbackAttributes)
                     .setAcceptsDelayedFocusGain(true)
+                    .setWillPauseWhenDucked(false)
                     .setOnAudioFocusChangeListener(audioFocusChangeListener)
                     .build();
                 audioManager.requestAudioFocus(audioFocusRequest);
@@ -1938,7 +2339,7 @@ public class MediaPlaybackService extends Service {
                 }
             }
             if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire(12 * 60 * 60 * 1000L); // Max 12 hours safe window
+                wakeLock.acquire(12 * 60 * 60 * 1000L);
             }
         } catch (Exception e) {
             e.printStackTrace();
@@ -1982,7 +2383,7 @@ public class MediaPlaybackService extends Service {
                 renderNotificationAndForeground(false, lastCoverUrl);
             }
         };
-        mainHandler.postDelayed(gracefulTeardownRunnable, 25000L); // 25-second window for next chapter loading
+        mainHandler.postDelayed(gracefulTeardownRunnable, 30000L);
     }
 
     private void cancelGracefulTeardown() {
@@ -2059,14 +2460,7 @@ public class MediaPlaybackService extends Service {
 
             notification = buildNotification(title, subtitle, book, isPlaying, artBitmap);
 
-            if (isPlaying) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-                } else {
-                    startForeground(NOTIFICATION_ID, notification);
-                }
-                isForegroundRunning = true;
-            } else if (!isForegroundRunning) {
+            if (isPlaying || !isForegroundRunning) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
                 } else {
@@ -2132,12 +2526,12 @@ public class MediaPlaybackService extends Service {
             .setContentText(subtitle)
             .setSubText(book)
             .setContentIntent(pendingContentIntent)
-            .setDeleteIntent(pendingStop)
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setStyle(mediaStyle)
             .addAction(android.R.drawable.ic_media_previous, "Lùi", pendingPrev)
             .addAction(
@@ -2146,6 +2540,10 @@ public class MediaPlaybackService extends Service {
                 pendingPlayPause
             )
             .addAction(android.R.drawable.ic_media_next, "Tiếp", pendingNext);
+
+        if (!isPlaying) {
+            builder.setDeleteIntent(pendingStop);
+        }
 
         if (artBitmap != null) {
             builder.setLargeIcon(artBitmap);
@@ -2230,17 +2628,19 @@ public class MediaPlaybackService extends Service {
     }
 
     private void clearPlayback() {
+        intentionalNativeStop = true;
         cancelGracefulTeardown();
         sIsPlaying = false;
         isNativeTtsMode = false;
         isForegroundRunning = false;
-        currentOnlineSentenceToken++;
-        if (onlinePlayer != null) {
+        currentPlaybackToken++;
+        if (activeMediaPlayer != null) {
+            isMediaPlayerPrepared = false;
             try {
-                onlinePlayer.reset();
-                onlinePlayer.release();
+                activeMediaPlayer.reset();
+                activeMediaPlayer.release();
             } catch (Throwable ignored) {}
-            onlinePlayer = null;
+            activeMediaPlayer = null;
         }
         stopSilentNativeAudio();
         cancelTtsWatchdog();
@@ -2283,24 +2683,25 @@ public class MediaPlaybackService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        // If playback is currently active, preserve foreground service so audio continues uninterrupted
     }
 
     @Override
     public void onDestroy() {
         super.onDestroy();
+        intentionalNativeStop = true;
         cancelGracefulTeardown();
         sInstance = null;
         sIsPlaying = false;
         isNativeTtsMode = false;
         isForegroundRunning = false;
-        currentOnlineSentenceToken++;
-        if (onlinePlayer != null) {
+        currentPlaybackToken++;
+        if (activeMediaPlayer != null) {
+            isMediaPlayerPrepared = false;
             try {
-                onlinePlayer.reset();
-                onlinePlayer.release();
+                activeMediaPlayer.reset();
+                activeMediaPlayer.release();
             } catch (Throwable ignored) {}
-            onlinePlayer = null;
+            activeMediaPlayer = null;
         }
         try {
             onlineTtsExecutor.shutdownNow();
@@ -2327,6 +2728,12 @@ public class MediaPlaybackService extends Service {
             isReceiverRegistered = false;
         }
 
+        if (isScreenReceiverRegistered && screenStateReceiver != null) {
+            try {
+                unregisterReceiver(screenStateReceiver);
+            } catch (Exception ignored) {}
+            isScreenReceiverRegistered = false;
+        }
 
         if (isAlarmReceiverRegistered && alarmAlertReceiver != null) {
             try {

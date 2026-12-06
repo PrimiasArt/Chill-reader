@@ -335,3 +335,59 @@ test('Female Voice Detection & Edge Prioritization - Prioritizes HoaiMy over Nam
 
   assert.equal(edgeVoices[0].name, 'Microsoft HoaiMy Online (Natural) - Vietnamese (Vietnam)');
 });
+
+
+test('Android Screen-Off Audio Architecture - Pre-load bridge attachment, WAV MediaPlayer WakeLock & Autonomous Java Queue', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const mainActivitySrc = fs.readFileSync(
+    path.resolve('android/app/src/main/java/com/chillreader/app/MainActivity.java'),
+    'utf8'
+  );
+  const serviceSrc = fs.readFileSync(
+    path.resolve('android/app/src/main/java/com/chillreader/app/MediaPlaybackService.java'),
+    'utf8'
+  );
+  const ttsEngineSrc = fs.readFileSync(
+    path.resolve('src/services/tts/ttsEngine.ts'),
+    'utf8'
+  );
+  const pkgJson = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
+  const versionJson = JSON.parse(fs.readFileSync(path.resolve('public/version.json'), 'utf8'));
+
+  // 1. MainActivity attaches AndroidMedia BEFORE super.load() calls webView.loadUrl()
+  const loadMethodIdx = mainActivitySrc.indexOf('protected void load()');
+  assert.ok(loadMethodIdx !== -1, 'MainActivity must override protected void load()');
+  const loadSlice = mainActivitySrc.slice(loadMethodIdx, loadMethodIdx + 500);
+  const attachIdx = loadSlice.indexOf('configureAndAttachWebView(preLoadWebView)');
+  const superLoadIdx = loadSlice.indexOf('super.load()');
+  assert.ok(attachIdx !== -1 && superLoadIdx !== -1 && attachIdx < superLoadIdx, 'AndroidMedia must attach before super.load()');
+  assert.ok(mainActivitySrc.includes('startNativeChapterPlaybackFull'), 'MainActivity must expose startNativeChapterPlaybackFull');
+  assert.ok(mainActivitySrc.includes('setUpcomingChaptersQueue'), 'MainActivity must expose setUpcomingChaptersQueue');
+  assert.ok(mainActivitySrc.includes('getNativePlaybackStateJson'), 'MainActivity must expose getNativePlaybackStateJson');
+
+  // 2. MediaPlaybackService synthesizes offline WAVs into Foreground MediaPlayer with PARTIAL_WAKE_LOCK & screen-off recovery
+  assert.ok(serviceSrc.includes('nativeTts.synthesizeToFile('), 'Service must synthesize offline TTS to local WAV');
+  assert.ok(
+    serviceSrc.includes('activeMediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK)'),
+    'MediaPlayer must hold kernel PARTIAL_WAKE_LOCK'
+  );
+  assert.ok(serviceSrc.includes('isMediaPlayerPrepared'), 'MediaPlayer must guard prepared state before start/getDuration');
+  assert.ok(serviceSrc.includes('!intentionalNativeStop && isNativeTtsMode && sIsPlaying'), 'onStop must auto-recover when OS interrupts TTS on screen lock');
+  assert.ok(serviceSrc.includes('Intent.ACTION_SCREEN_OFF'), 'Service must monitor ACTION_SCREEN_OFF');
+  assert.ok(serviceSrc.includes('tryAdvanceFromJavaUpcomingQueue()'), 'Service must advance chapters autonomously in Java');
+
+  // 3. TTSEngine connects full metadata, 10-chapter lookahead queue, auto-advance callback & state reconciliation
+  assert.ok(ttsEngineSrc.includes('startNativeChapterPlaybackFull('), 'ttsEngine must call startNativeChapterPlaybackFull');
+  assert.ok(ttsEngineSrc.includes('setUpcomingChaptersQueue('), 'ttsEngine must push upcoming chapters queue');
+  assert.ok(ttsEngineSrc.includes('onNativeAutoAdvancedChapter('), 'ttsEngine must handle onNativeAutoAdvancedChapter');
+  assert.ok(ttsEngineSrc.includes('getNativePlaybackStateJson('), 'ttsEngine must reconcile native playback state JSON');
+
+  // 4. Versioned APK naming & version bump consistency
+  assert.equal(pkgJson.version, versionJson.versionName, 'package.json and public/version.json versionName must match');
+  assert.ok(
+    versionJson.downloadUrl.includes(`ChillReader-v${versionJson.versionName}.apk`),
+    'downloadUrl must point to versioned APK file name'
+  );
+});

@@ -155,6 +155,7 @@ class TTSEngine {
 
   // Guard against race conditions and obsolete callbacks
   private playbackToken = 0;
+  private queuePushToken = 0;
   private consecutiveErrors = 0;
   private lastPauseTimestamp = 0;
 
@@ -211,9 +212,10 @@ class TTSEngine {
         }
       });
 
-      // Sync background audio focus coexistence with Android system
+      // Sync background audio focus coexistence & reconcile any persisted overnight native progress
       setTimeout(() => {
         this.syncPlayAlongOtherApps(this.settings.playAlongOtherApps !== false);
+        this.syncNativePlaybackIndex();
       }, 500);
 
       // Expose globally for Android WebView Bridge callbacks
@@ -620,6 +622,16 @@ class TTSEngine {
       this.syncPlayAlongOtherApps(newSettings.playAlongOtherApps);
     }
 
+    if (newSettings.autoNextChapter !== undefined) {
+      try {
+        const androidMedia = (window as any).AndroidMedia;
+        androidMedia?.setAutoNextChapter?.(newSettings.autoNextChapter !== false);
+      } catch {}
+      if (newSettings.autoNextChapter !== false && this.currentStoryId) {
+        this.pushUpcomingChaptersToNative().catch(() => {});
+      }
+    }
+
     // Immediately update live playbackRate on all players
     this.applyPlaybackRate(this.audioPlayers[0]);
     this.applyPlaybackRate(this.audioPlayers[1]);
@@ -657,19 +669,7 @@ class TTSEngine {
         }
 
         const androidMedia = (window as any).AndroidMedia;
-        if (androidMedia && typeof androidMedia.startNativeChapterPlayback === 'function') {
-          const processedSentences = this.sentences.map(s => pronunciationService.applyRules(s));
-          androidMedia.startNativeChapterPlayback(
-            this.currentChapterTitle || 'Đang nghe truyện',
-            this.currentBookTitle || 'Chill Reader',
-            this.currentAuthor || '',
-            this.currentCoverUrl || '',
-            JSON.stringify(processedSentences),
-            this.currentSentenceIndex,
-            this.settings.rate || 1.0,
-            this.settings.pitch || 1.0,
-            this.settings.voiceURI || ''
-          );
+        if (this.dispatchStartNativeChapterPlayback()) {
           return;
         }
 
@@ -860,7 +860,11 @@ class TTSEngine {
     } catch {}
 
     const androidMedia = (window as any).AndroidMedia;
-    const hasNativeBridge = Boolean(androidMedia && typeof androidMedia.startNativeChapterPlayback === 'function');
+    const hasNativeBridge = Boolean(
+      androidMedia &&
+      (typeof androidMedia.startNativeChapterPlaybackFull === 'function' ||
+       typeof androidMedia.startNativeChapterPlayback === 'function')
+    );
 
     if (hasNativeBridge || this.isNativeVoice()) {
       this.stopBackgroundAudioContext();
@@ -899,19 +903,7 @@ class TTSEngine {
       ambientAudioService.setSound(ambientAudioService.getType());
     }
 
-    if (hasNativeBridge) {
-      const processedSentences = this.sentences.map(s => pronunciationService.applyRules(s));
-      androidMedia.startNativeChapterPlayback(
-        this.currentChapterTitle || 'Đang nghe truyện',
-        this.currentBookTitle || 'Chill Reader',
-        this.currentAuthor || '',
-        this.currentCoverUrl || '',
-        JSON.stringify(processedSentences),
-        this.currentSentenceIndex,
-        this.settings.rate || 1.0,
-        this.settings.pitch || 1.0,
-        this.settings.voiceURI || ''
-      );
+    if (hasNativeBridge && this.dispatchStartNativeChapterPlayback()) {
       this.notifyState('playing');
       return;
     }
@@ -1525,10 +1517,107 @@ class TTSEngine {
     this.playBrowserTTS(sentence, currentToken);
   }
 
-  private playNativeAndroidTTS(sentence: string, currentToken: number) {
+  /**
+   * Build autonomous upcoming chapters queue for Android MediaPlaybackService
+   * so chapters advance 100% natively in Java even when WebView is frozen during screen-off Doze!
+   */
+  public async buildUpcomingChaptersQueue(
+    storyId: string,
+    afterChapterNumber: number,
+    maxChapters: number = 10
+  ): Promise<Array<{ storyId: string; chapterNumber: number; chapterTitle: string; sentences: string[] }>> {
+    if (!storyId || afterChapterNumber <= 0 || maxChapters <= 0) return [];
+    try {
+      const chapters = await db.getStoryChapters(storyId);
+      if (!chapters || chapters.length === 0) return [];
+
+      const sorted = [...chapters]
+        .filter(c => Number(c.chapterNumber) > Number(afterChapterNumber))
+        .sort((a, b) => Number(a.chapterNumber) - Number(b.chapterNumber));
+
+      const queue: Array<{ storyId: string; chapterNumber: number; chapterTitle: string; sentences: string[] }> = [];
+      for (const ch of sorted) {
+        if (queue.length >= maxChapters) break;
+        const chNum = Number(ch.chapterNumber);
+        let fullCh = ch;
+        if (!fullCh.content || !fullCh.content.trim()) {
+          const fromDb = await db.getChapter(storyId, chNum);
+          if (fromDb && fromDb.content && fromDb.content.trim()) {
+            fullCh = fromDb;
+          }
+        }
+        if (!fullCh.content || !fullCh.content.trim()) continue;
+
+        const chapterTitle =
+          formatChapterHeading(chNum, fullCh.title) || fullCh.title || `Chương ${chNum}`;
+        const sentences = this.prepareChapterSentences(fullCh.content, chNum, fullCh.title).map(s =>
+          pronunciationService.applyRules(s)
+        );
+        if (sentences.length > 0) {
+          queue.push({
+            storyId,
+            chapterNumber: chNum,
+            chapterTitle,
+            sentences
+          });
+        }
+      }
+      return queue;
+    } catch (e) {
+      console.warn('Failed to build upcoming native chapters queue:', e);
+      return [];
+    }
+  }
+
+  public async pushUpcomingChaptersToNative(): Promise<void> {
+    if (typeof window === 'undefined') return;
     const androidMedia = (window as any).AndroidMedia;
-    if (androidMedia && typeof androidMedia.startNativeChapterPlayback === 'function') {
-      const processedSentences = this.sentences.map(s => pronunciationService.applyRules(s));
+    if (!androidMedia || typeof androidMedia.setUpcomingChaptersQueue !== 'function') return;
+
+    if (!this.currentStoryId || !this.currentChapterNumber || this.settings.autoNextChapter === false) {
+      try {
+        androidMedia.setUpcomingChaptersQueue('[]');
+      } catch {}
+      return;
+    }
+
+    const token = ++this.queuePushToken;
+    const queue = await this.buildUpcomingChaptersQueue(this.currentStoryId, this.currentChapterNumber, 10);
+    if (token !== this.queuePushToken) return;
+
+    try {
+      androidMedia.setUpcomingChaptersQueue(JSON.stringify(queue));
+    } catch (e) {
+      console.warn('Failed to send upcoming chapters queue to AndroidMedia:', e);
+    }
+  }
+
+  private dispatchStartNativeChapterPlayback(): boolean {
+    if (typeof window === 'undefined') return false;
+    const androidMedia = (window as any).AndroidMedia;
+    if (!androidMedia) return false;
+
+    const processedSentences = this.sentences.map(s => pronunciationService.applyRules(s));
+    if (typeof androidMedia.startNativeChapterPlaybackFull === 'function') {
+      androidMedia.startNativeChapterPlaybackFull(
+        this.currentStoryId || '',
+        Number(this.currentChapterNumber) || 0,
+        this.currentChapterTitle || 'Đang nghe truyện',
+        this.currentBookTitle || 'Chill Reader',
+        this.currentAuthor || '',
+        this.currentCoverUrl || '',
+        JSON.stringify(processedSentences),
+        this.currentSentenceIndex,
+        this.settings.rate || 1.0,
+        this.settings.pitch || 1.0,
+        this.settings.voiceURI || '',
+        this.settings.autoNextChapter !== false
+      );
+      this.pushUpcomingChaptersToNative().catch(() => {});
+      return true;
+    }
+
+    if (typeof androidMedia.startNativeChapterPlayback === 'function') {
       androidMedia.startNativeChapterPlayback(
         this.currentChapterTitle || 'Đang nghe truyện',
         this.currentBookTitle || 'Chill Reader',
@@ -1540,8 +1629,18 @@ class TTSEngine {
         this.settings.pitch || 1.0,
         this.settings.voiceURI || ''
       );
+      this.pushUpcomingChaptersToNative().catch(() => {});
+      return true;
+    }
+
+    return false;
+  }
+
+  private playNativeAndroidTTS(sentence: string, currentToken: number) {
+    if (this.dispatchStartNativeChapterPlayback()) {
       return;
     }
+    const androidMedia = (window as any).AndroidMedia;
     if (androidMedia && typeof androidMedia.speakNative === 'function') {
       const processedText = pronunciationService.applyRules(sentence);
       const utteranceId = `utt_${currentToken}_${this.currentSentenceIndex}`;
@@ -1750,9 +1849,147 @@ class TTSEngine {
     }
   }
 
+  /**
+   * Invoked by Android MediaPlaybackService when it autonomously advances to the next chapter
+   * from its Java queue (including while screen is off). Updates JS state, DB, Cloud, and refills lookahead queue!
+   */
+  public onNativeAutoAdvancedChapter(chapterNumber: number, chapterTitle: string) {
+    const nextNum = Number(chapterNumber);
+    if (!nextNum || nextNum <= 0) return;
+
+    this.playbackToken++;
+    this.clearAudioBlobCache();
+    this.currentChapterNumber = nextNum;
+    this.currentChapterTitle = chapterTitle || formatChapterHeading(nextNum, '') || `Chương ${nextNum}`;
+    this.currentSentenceIndex = 0;
+    this.updateMediaSessionMetadata();
+
+    this.listeners.forEach(l => l.onChapterChange?.(nextNum, this.currentChapterTitle));
+    this.persistCurrentProgress(true);
+
+    if (this.currentStoryId) {
+      const activeStoryId = this.currentStoryId;
+      db.getChapter(activeStoryId, nextNum)
+        .then(ch => {
+          if (this.currentStoryId !== activeStoryId || this.currentChapterNumber !== nextNum) return;
+          if (ch && ch.content) {
+            this.sentences = this.prepareChapterSentences(ch.content, nextNum, ch.title);
+            if (this.currentSentenceIndex < this.sentences.length) {
+              this.notifySentence(this.currentSentenceIndex, this.sentences[this.currentSentenceIndex]);
+            }
+          }
+        })
+        .catch(() => {});
+
+      // Refill the 10-chapter Java queue for endless overnight playback
+      this.pushUpcomingChaptersToNative().catch(() => {});
+    }
+  }
+
   public syncNativePlaybackIndex() {
+    if (typeof window === 'undefined') return;
     const androidMedia = (window as any).AndroidMedia;
-    if (androidMedia && typeof androidMedia.getNativePlaybackIndex === 'function' && this.state === 'playing') {
+    if (!androidMedia) return;
+
+    if (typeof androidMedia.getNativePlaybackStateJson === 'function') {
+      try {
+        const raw = androidMedia.getNativePlaybackStateJson();
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (parsed && typeof parsed === 'object') {
+          const {
+            active,
+            isPlaying,
+            storyId,
+            chapterNumber,
+            chapterTitle,
+            sentenceIndex,
+            updatedAt
+          } = parsed;
+
+          if (active) {
+            const targetState: TTSState = isPlaying ? 'playing' : 'paused';
+            if (this.state !== targetState) {
+              this.state = targetState;
+              this.listeners.forEach(l => l.onStateChange?.(targetState));
+              this.updateMediaSessionPlaybackState();
+            }
+
+            const chNum = Number(chapterNumber) || 0;
+            const sentIdx = Math.max(0, Number(sentenceIndex) || 0);
+
+            if (storyId && storyId === this.currentStoryId && chNum > 0) {
+              if (chNum !== Number(this.currentChapterNumber)) {
+                this.currentChapterNumber = chNum;
+                this.currentChapterTitle = chapterTitle || formatChapterHeading(chNum, '') || `Chương ${chNum}`;
+                this.currentSentenceIndex = sentIdx;
+                this.listeners.forEach(l => l.onChapterChange?.(chNum, this.currentChapterTitle));
+
+                db.getChapter(storyId, chNum)
+                  .then(ch => {
+                    if (this.currentStoryId !== storyId || this.currentChapterNumber !== chNum) return;
+                    if (ch && ch.content) {
+                      this.sentences = this.prepareChapterSentences(ch.content, chNum, ch.title);
+                      const clamped = Math.min(sentIdx, Math.max(0, this.sentences.length - 1));
+                      this.currentSentenceIndex = clamped;
+                      if (this.sentences[clamped]) {
+                        this.notifySentence(clamped, this.sentences[clamped]);
+                      }
+                    }
+                    this.persistCurrentProgress(true);
+                  })
+                  .catch(() => {});
+
+                this.pushUpcomingChaptersToNative().catch(() => {});
+              } else {
+                if (sentIdx >= 0 && sentIdx < this.sentences.length) {
+                  this.currentSentenceIndex = sentIdx;
+                  this.notifySentence(sentIdx, this.sentences[sentIdx]);
+                }
+                this.persistCurrentProgress(true);
+              }
+            }
+            return;
+          }
+
+          // Service inactive: reconcile any persisted overnight progress from SharedPreferences into IndexedDB & Cloud
+          if (!active && storyId && Number(chapterNumber) > 0 && Number(updatedAt) > 0) {
+            const chNum = Number(chapterNumber);
+            const sentIdx = Math.max(0, Number(sentenceIndex) || 0);
+            const savedTs = Number(updatedAt);
+            db.stories
+              .get(storyId)
+              .then(async story => {
+                if (!story) return;
+                if (savedTs > (story.lastReadAt || 0)) {
+                  const totalCh = Math.max(1, story.totalChapters || chNum);
+                  const pct = Math.min(100, Math.round((chNum / totalCh) * 100));
+                  const updated = {
+                    ...story,
+                    currentChapterNumber: chNum,
+                    currentSentenceIndex: sentIdx,
+                    currentProgressPercent: pct,
+                    lastReadAt: savedTs
+                  };
+                  await db.stories.update(storyId, {
+                    currentChapterNumber: chNum,
+                    currentSentenceIndex: sentIdx,
+                    currentProgressPercent: pct,
+                    lastReadAt: savedTs
+                  });
+                  this.listeners.forEach(l => l.onProgressSaved?.(storyId, chNum, sentIdx));
+                  supabaseSync.pushStoryProgress(updated, { keepalive: true }).catch(() => {});
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to sync native playback state JSON:', e);
+      }
+    }
+
+    if (typeof androidMedia.getNativePlaybackIndex === 'function' && this.state === 'playing') {
       const idx = androidMedia.getNativePlaybackIndex();
       if (typeof idx === 'number' && idx >= 0 && idx < this.sentences.length) {
         this.currentSentenceIndex = idx;

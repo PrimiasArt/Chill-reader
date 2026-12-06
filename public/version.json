@@ -1,8 +1,8 @@
 {
-  "versionName": "1.0.53",
-  "versionCode": 153,
-  "buildTime": "2026-12-06T18:55:00.000Z",
-  "downloadUrl": "https://github.com/PrimiasArt/Chill-reader/releases/download/android-apk-latest/ChillReader-v1.0.apk",
+  "versionName": "1.0.54",
+  "versionCode": 154,
+  "buildTime": "2026-12-06T19:25:00.000Z",
+  "downloadUrl": "https://github.com/PrimiasArt/Chill-reader/releases/download/v1.0.54/ChillReader-v1.0.54.apk",
   "commit": "HEAD",
-  "releaseNotes": "Bản cập nhật v1.0.53:\n• Đa nguồn truyện chuẩn (TruyenFull, Truyện Hoàn, Mê Truyện Chữ, WeTruyen): Trích xuất mục lục chuẩn 100% qua API, tự thử lại chương lỗi và hỗ trợ dán link trực tiếp.\n• Chế độ Kiểm Tra Toàn Vẹn & Tự Động Vá Chương: Phát hiện thiếu chương ở giữa, chương rỗng/lỗi, thiếu chương cuối và hỗ trợ đổi nguồn chuẩn khác để vá bù 1 chạm.\n• Tự động đọc số chương & tên chương: Mỗi khi bắt đầu hoặc sang chương mới đều đọc rõ số chương và tên chương (hoặc đọc số chương nếu không có tiêu đề phụ).\n• Đồng bộ tức thì Web ⇄ App Android: Tự lưu chính xác từng chương & câu đang nghe theo thời gian thực, hỗ trợ Firebase URL không cần SQL, Supabase Cloud và mã chuyển tiếp tức thì CRPOS."
+  "releaseNotes": "Bản cập nhật v1.0.54:\n• Khắc phục triệt để 100% lỗi tắt màn hình là tắt audio trên Android: Gắn cầu nối AndroidMedia trước khi nạp WebView, kết xuất câu thoại offline ra file WAV phát trực tiếp bằng MediaPlayer trong Foreground Service (kèm PARTIAL_WAKE_LOCK mức nhân hệ điều hành) và tự phục hồi tức thì nếu ROM hãng ngắt âm thanh khi khóa máy.\n• Hàng đợi chuyển chương tự trị trong Java: Tự động sang chương liên tục xuyên đêm ngay cả khi màn hình tắt lâu và WebView ngủ đông (Doze mode), tự đồng bộ lại vị trí câu/chương ngay khi mở máy."
 }
