@@ -152,6 +152,110 @@ export function normalizeSourceUrl(rawUrl) {
   return url;
 }
 
+function parseWetruyenListRows(html) {
+  const results = [];
+  const rows = html.split('<div class="row" itemscope');
+
+  for (let i = 1; i < rows.length; i++) {
+    const block = rows[i];
+    const titleM = block.match(/<h3 class="truyen-title"[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*title="([^"]+)"/i) ||
+                   block.match(/<h3[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*title="([^"]+)"/i) ||
+                   block.match(/<a[^>]+href="([^"]+)"[^>]*title="([^"]+)"/i);
+    if (!titleM) continue;
+
+    const sourceUrl = titleM[1];
+    const title = decodeHtmlEntities(titleM[2].trim());
+
+    const authorM = block.match(/itemprop="author"[^>]*>([\s\S]*?)(?:<\/div>|<span class="author">)/i) ||
+                    block.match(/<span class="author"[^>]*itemprop="author"[^>]*>([\s\S]*?)<\/span>/i);
+    const author = authorM ? decodeHtmlEntities(authorM[1].replace(/<[^>]+>/g, '').trim()) : 'Đang cập nhật';
+
+    const chM = block.match(/(\d+)\s*chương/i) ||
+                block.match(/Chương\s*(?:<\/span><\/span>)?\s*(\d+)/i);
+    const isFull = /label-full/i.test(block);
+    const isHot = /label-hot/i.test(block);
+    const isNew = /label-new/i.test(block);
+
+    const chapCountText = chM ? `${chM[1]} chương` : '';
+    const latestChapter = isFull && chapCountText
+      ? `${chapCountText} · Full`
+      : (isFull ? 'Hoàn thành' : chapCountText);
+
+    const coverM = block.match(/data-desk-image="([^"]+)"/i) ||
+                   block.match(/data-image="([^"]+)"/i) ||
+                   block.match(/src="([^"]*(?:covers|medias)[^"]*)"/i);
+    const coverUrl = coverM ? coverM[1] : '';
+
+    const tags = [];
+    if (isHot) tags.push('Hot');
+    if (isFull) tags.push('Full');
+    if (isNew) tags.push('Mới');
+
+    const slug = sourceUrl.split('/').filter(Boolean).pop() || '';
+
+    results.push({
+      id: `wt-${slug}`,
+      title,
+      author,
+      coverUrl,
+      description: latestChapter ? `${latestChapter} · Đọc miễn phí` : '',
+      latestChapter,
+      sourceUrl,
+      sourceName: 'WeTruyen',
+      tags
+    });
+  }
+
+  return results;
+}
+
+const WETRUYEN_FEED_URLS = {
+  updated: 'https://wetruyen.com/truyen-moi-cap-nhat/',
+  hot: 'https://wetruyen.com/truyen-hot/',
+  new: 'https://wetruyen.com/truyen-moi-dang/',
+  full: 'https://wetruyen.com/truyen-full/',
+  completed: 'https://wetruyen.com/truyen-full/',
+  'light-novel': 'https://wetruyen.com/truyen-light-novel/full/',
+  'tien-hiep': 'https://wetruyen.com/truyen-tien-hiep/full/',
+  'huyen-huyen': 'https://wetruyen.com/truyen-huyen-huyen/full/',
+  'di-gioi': 'https://wetruyen.com/truyen-di-gioi/full/',
+  'vong-du': 'https://wetruyen.com/truyen-vong-du/full/',
+  'do-thi': 'https://wetruyen.com/truyen-do-thi/full/',
+  'kiem-hiep': 'https://wetruyen.com/truyen-kiem-hiep/full/',
+  'ngon-tinh': 'https://wetruyen.com/truyen-ngon-tinh/full/',
+  'xuyen-khong': 'https://wetruyen.com/truyen-xuyen-khong/full/',
+  'he-thong': 'https://wetruyen.com/truyen-he-thong/full/',
+  'mat-the': 'https://wetruyen.com/truyen-mat-the/full/',
+  'khoa-huyen': 'https://wetruyen.com/truyen-khoa-huyen/full/'
+};
+
+// ---------------------- FEED ----------------------
+export async function handleFeed(type = 'updated', page = 1) {
+  const safeType = WETRUYEN_FEED_URLS[type] ? type : 'updated';
+  const safePage = Math.max(1, Math.min(50, parseInt(page, 10) || 1));
+  const baseUrl = WETRUYEN_FEED_URLS[safeType];
+  const url = safePage > 1 ? `${baseUrl}trang-${safePage}/` : baseUrl;
+
+  const res = await fetch(url, { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(9000) });
+  if (!res.ok) {
+    throw new Error(`Không thể tải danh sách truyện (HTTP ${res.status})`);
+  }
+
+  const html = await res.text();
+  const results = parseWetruyenListRows(html);
+
+  const pageNums = [...html.matchAll(/trang-(\d+)/gi)].map(m => parseInt(m[1], 10)).filter(n => !isNaN(n));
+  const maxPage = pageNums.length > 0 ? Math.max(...pageNums) : safePage;
+  const hasNextPage = results.length >= 20 && safePage < Math.max(maxPage, safePage + 1);
+
+  return {
+    type: safeType,
+    page: safePage,
+    hasNextPage,
+    results
+  };
+}
+
 export function detectSourceType(url) {
   const u = (url || '').toLowerCase();
   if (u.includes('truyenfull.')) return 'truyenfull';
@@ -1042,6 +1146,15 @@ export default async function handler(req, res) {
   try {
     const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const action = urlObj.searchParams.get('action') || (req.body && req.body.action);
+
+    if (action === 'feed') {
+      const type = urlObj.searchParams.get('type') || 'updated';
+      const page = urlObj.searchParams.get('page') || '1';
+      const feed = await handleFeed(type, page);
+      res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate=600');
+      res.status(200).json({ success: true, ...feed });
+      return;
+    }
 
     if (action === 'search') {
       const q = urlObj.searchParams.get('q') || '';

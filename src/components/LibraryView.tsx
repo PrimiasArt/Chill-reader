@@ -29,7 +29,8 @@ import { readingStatsService } from '../services/stats/readingStatsService';
 import { vaultService } from '../services/backup/vaultService';
 import { ReadingStatsModal } from './ReadingStatsModal';
 import { StoryIntegrityModal } from './StoryIntegrityModal';
-import type { Story } from '../types';
+import { fetchFeed, type FeedCategory } from '../services/crawler';
+import type { Story, CrawlSearchResult } from '../types';
 
 interface LibraryViewProps {
   stories: Story[];
@@ -66,6 +67,29 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [integrityTargetStory, setIntegrityTargetStory] = useState<Story | null>(null);
   const [showIntegrityModal, setShowIntegrityModal] = useState(false);
   const [streakDays, setStreakDays] = useState(1);
+
+  // Compact Live Feed strip state on Home
+  const [homeFeedTab, setHomeFeedTab] = useState<FeedCategory>('updated');
+  const [homeFeedItems, setHomeFeedItems] = useState<CrawlSearchResult[]>([]);
+  const [isLoadingHomeFeed, setIsLoadingHomeFeed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsLoadingHomeFeed(true);
+    fetchFeed(homeFeedTab, 1)
+      .then((res) => {
+        if (!cancelled) {
+          setHomeFeedItems(res.results.slice(0, 10));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsLoadingHomeFeed(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [homeFeedTab]);
 
   // Vault state
   const [isExportingVault, setIsExportingVault] = useState(false);
@@ -685,6 +709,100 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           ))}
         </div>
       )}
+
+      {/* Home Live Feed Strip (Mới cập nhật / Hot / Truyện mới / Light Novel) */}
+      <section className="mt-10 pt-6 border-t border-white/5">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex items-center gap-2">
+            <Compass className="w-4 h-4 text-amber-400" />
+            <h2 className="text-base font-bold text-zinc-100">Truyện mới &amp; Cập nhật</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenCrawler}
+            className="text-xs font-semibold text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+          >
+            Xem tất cả →
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 overflow-x-auto pb-2 mb-4 no-scrollbar">
+          {([
+            { id: 'updated', label: 'Mới cập nhật' },
+            { id: 'hot', label: 'Hot' },
+            { id: 'new', label: 'Truyện mới' },
+            { id: 'light-novel', label: 'Light Novel' }
+          ] as { id: FeedCategory; label: string }[]).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setHomeFeedTab(tab.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all cursor-pointer shrink-0 ${
+                homeFeedTab === tab.id
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                  : 'bg-zinc-900/70 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {isLoadingHomeFeed ? (
+          <div className="flex gap-3 overflow-x-auto pb-2 no-scrollbar">
+            {Array.from({ length: 5 }).map((_, i) => (
+              <div key={i} className="w-32 shrink-0 animate-pulse space-y-2">
+                <div className="w-32 h-44 rounded-xl bg-zinc-800/80" />
+                <div className="h-3 bg-zinc-800/80 rounded w-5/6" />
+                <div className="h-2.5 bg-zinc-800/60 rounded w-2/3" />
+              </div>
+            ))}
+          </div>
+        ) : homeFeedItems.length > 0 ? (
+          <div className="flex gap-3 overflow-x-auto pb-2 no-scrollbar">
+            {homeFeedItems.map((item) => (
+              <div
+                key={item.id}
+                onClick={onOpenCrawler}
+                className="w-32 shrink-0 group cursor-pointer"
+                title={item.title}
+              >
+                <div className="relative w-32 h-44 rounded-xl overflow-hidden bg-zinc-900 border border-white/5 shadow-md mb-2">
+                  {item.coverUrl ? (
+                    <img
+                      src={item.coverUrl}
+                      alt={item.title}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center p-2 text-center text-[10px] text-zinc-400">
+                      {item.title}
+                    </div>
+                  )}
+                  {item.tags && item.tags.length > 0 && (
+                    <span className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shadow ${
+                      item.tags.includes('Hot')
+                        ? 'bg-rose-500 text-white'
+                        : item.tags.includes('Full')
+                        ? 'bg-emerald-500 text-zinc-950'
+                        : 'bg-amber-400 text-zinc-950'
+                    }`}>
+                      {item.tags[0]}
+                    </span>
+                  )}
+                </div>
+                <h4 className="text-xs font-semibold text-zinc-200 line-clamp-2 leading-snug group-hover:text-amber-300 transition-colors">
+                  {item.title}
+                </h4>
+                <p className="text-[10px] text-zinc-500 truncate mt-0.5">
+                  {item.latestChapter || item.author}
+                </p>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </section>
 
       {/* Reading Stats & Streak Modal */}
       {showStatsModal && (

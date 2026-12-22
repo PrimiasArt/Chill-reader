@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Search,
   Compass,
@@ -13,17 +13,25 @@ import {
   BookOpen,
   ShieldAlert,
   Wrench,
-  Globe
+  Globe,
+  RefreshCw,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  Clock
 } from 'lucide-react';
 import {
   searchStories,
+  fetchFeed,
   fetchStoryDetail,
   fetchChapterContent,
   batchDownloadChapters,
   generateStoryId,
   pickBestChapterTitle,
+  FEED_CATEGORIES,
   POPULAR_RECOMMENDED_STORIES,
   CRAWLER_SOURCES,
+  type FeedCategory,
   type CrawlerSourceFilter,
   type CrawledStoryDetail
 } from '../services/crawler';
@@ -46,9 +54,44 @@ function getSourceBadgeClass(sourceName: string): string {
 export const CrawlView: React.FC<CrawlViewProps> = ({ onStoryCrawled }) => {
   const [keyword, setKeyword] = useState('');
   const [selectedSource, setSelectedSource] = useState<CrawlerSourceFilter>('all');
+  const [activeSearchQuery, setActiveSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<CrawlSearchResult[]>(POPULAR_RECOMMENDED_STORIES);
 
+  // Live Feed state
+  const [feedCategory, setFeedCategory] = useState<FeedCategory>('updated');
+  const [feedPage, setFeedPage] = useState(1);
+  const [hasNextPage, setHasNextPage] = useState(false);
+  const [isLoadingFeed, setIsLoadingFeed] = useState(true);
+  const [isFeedFallback, setIsFeedFallback] = useState(false);
+
+  const loadFeed = useCallback(async (category: FeedCategory, page: number) => {
+    setIsLoadingFeed(true);
+    try {
+      const data = await fetchFeed(category, page);
+      setSearchResults(data.results);
+      setFeedPage(data.page);
+      setHasNextPage(data.hasNextPage);
+      setIsFeedFallback(Boolean(data.isFallback));
+    } finally {
+      setIsLoadingFeed(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadFeed(feedCategory, feedPage);
+  }, [feedCategory, feedPage, loadFeed]);
+
+  const handleSelectFeedCategory = (cat: FeedCategory) => {
+    setKeyword('');
+    setActiveSearchQuery('');
+    if (cat === feedCategory && feedPage === 1) {
+      loadFeed(cat, 1);
+    } else {
+      setFeedCategory(cat);
+      setFeedPage(1);
+    }
+  };
   // Selected story for detail & downloading
   const [selectedStory, setSelectedStory] = useState<CrawlSearchResult | null>(null);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
@@ -79,9 +122,18 @@ export const CrawlView: React.FC<CrawlViewProps> = ({ onStoryCrawled }) => {
   } | null>(null);
 
   const runSearch = async (q: string, src: CrawlerSourceFilter) => {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setActiveSearchQuery('');
+      await loadFeed(feedCategory, 1);
+      return;
+    }
+
     setIsSearching(true);
+    setActiveSearchQuery(trimmed);
+    setIsFeedFallback(false);
     try {
-      const results = await searchStories(q, src);
+      const results = await searchStories(trimmed, src);
       setSearchResults(results);
     } catch (err) {
       console.error('Search error:', err);
@@ -334,9 +386,11 @@ export const CrawlView: React.FC<CrawlViewProps> = ({ onStoryCrawled }) => {
               type="button"
               onClick={() => {
                 setKeyword('');
-                runSearch('', selectedSource);
+                setActiveSearchQuery('');
+                loadFeed(feedCategory, 1);
               }}
               className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 cursor-pointer"
+              aria-label="Xóa tìm kiếm"
             >
               <X className="w-4 h-4" />
             </button>
@@ -348,52 +402,120 @@ export const CrawlView: React.FC<CrawlViewProps> = ({ onStoryCrawled }) => {
           className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 font-semibold text-sm transition-all cursor-pointer shrink-0"
         >
           {isSearching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-          Tìm kiếm
+          <span>Tìm kiếm</span>
         </button>
       </form>
 
-      {/* Source Selector Filter Pills */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-2 mb-6">
-        {CRAWLER_SOURCES.map((src) => {
-          const isActive = selectedSource === src.id;
+      {/* Live Feed Category Tabs */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-2 mb-3 no-scrollbar">
+        {FEED_CATEGORIES.map((cat) => {
+          const isActive = !activeSearchQuery && feedCategory === cat.id;
           return (
             <button
-              key={src.id}
+              key={cat.id}
               type="button"
-              onClick={() => handleSourceChange(src.id)}
-              title={src.description}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap border transition-all cursor-pointer ${
+              onClick={() => handleSelectFeedCategory(cat.id)}
+              className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all cursor-pointer shrink-0 ${
                 isActive
-                  ? 'bg-amber-500 text-zinc-950 border-amber-400 font-bold shadow-md shadow-amber-500/20'
-                  : 'bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 border-zinc-800'
+                  ? 'bg-amber-500 text-zinc-950 border-amber-400 shadow-md shadow-amber-500/20'
+                  : 'bg-zinc-900/80 text-zinc-300 border-zinc-800 hover:border-amber-500/40 hover:text-amber-300'
               }`}
             >
-              <Globe className={`w-3.5 h-3.5 ${isActive ? 'text-zinc-950' : 'text-amber-400'}`} />
-              <span>{src.name}</span>
-              <span className={`text-[10px] px-1.5 py-0.2 rounded-md ${
-                isActive ? 'bg-zinc-950/20 text-zinc-950' : 'bg-zinc-800 text-zinc-400'
-              }`}>
-                {src.badge}
-              </span>
+              {cat.id === 'hot' && <Flame className="w-3.5 h-3.5" />}
+              {cat.id === 'updated' && <Clock className="w-3.5 h-3.5" />}
+              {cat.id === 'light-novel' && <Sparkles className="w-3.5 h-3.5" />}
+              <span>{cat.label}</span>
             </button>
           );
         })}
+
+        <button
+          type="button"
+          onClick={() => {
+            if (activeSearchQuery) {
+              runSearch(activeSearchQuery, selectedSource);
+            } else {
+              loadFeed(feedCategory, feedPage);
+            }
+          }}
+          disabled={isLoadingFeed || isSearching}
+          className="ml-auto p-2 rounded-xl bg-zinc-900/80 border border-zinc-800 text-zinc-400 hover:text-amber-400 hover:border-amber-500/40 transition-all cursor-pointer shrink-0"
+          title="Làm mới danh sách"
+          aria-label="Làm mới"
+        >
+          <RefreshCw className={`w-4 h-4 ${isLoadingFeed || isSearching ? 'animate-spin text-amber-400' : ''}`} />
+        </button>
       </div>
+
+      {/* Source Selector Filter Pills */}
+      {activeSearchQuery && (
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-2 mb-6">
+          {CRAWLER_SOURCES.map((src) => {
+            const isActive = selectedSource === src.id;
+            return (
+              <button
+                key={src.id}
+                type="button"
+                onClick={() => handleSourceChange(src.id)}
+                title={src.description}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap border transition-all cursor-pointer ${
+                  isActive
+                    ? 'bg-amber-500 text-zinc-950 border-amber-400 font-bold shadow-md shadow-amber-500/20'
+                    : 'bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 border-zinc-800'
+                }`}
+              >
+                <Globe className={`w-3.5 h-3.5 ${isActive ? 'text-zinc-950' : 'text-amber-400'}`} />
+                <span>{src.name}</span>
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-md ${
+                  isActive ? 'bg-zinc-950/20 text-zinc-950' : 'bg-zinc-800 text-zinc-400'
+                }`}>
+                  {src.badge}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Novel Results Grid */}
       <div>
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-base font-semibold text-zinc-200 flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-amber-400" />
-            {keyword ? `Kết quả tìm kiếm cho "${keyword}"` : 'Truyện đề cử từ các nguồn chuẩn'}
+        <div className="flex items-center justify-between gap-2 mb-4">
+          <h2 className="text-base font-semibold text-zinc-200 flex items-center gap-2 min-w-0 truncate">
+            <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="truncate">
+              {activeSearchQuery
+                ? `Kết quả tìm kiếm cho "${activeSearchQuery}"`
+                : `${FEED_CATEGORIES.find(c => c.id === feedCategory)?.label || 'Mới cập nhật'}${feedPage > 1 ? ` · Trang ${feedPage}` : ''}`}
+            </span>
           </h2>
-          <span className="text-xs text-zinc-400">{searchResults.length} phiên bản nguồn</span>
+          <span className="text-xs text-zinc-400 shrink-0">{searchResults.length} tác phẩm</span>
         </div>
 
-        {isSearching ? (
-          <div className="py-16 text-center space-y-3">
-            <Loader2 className="w-8 h-8 text-amber-400 animate-spin mx-auto" />
-            <p className="text-xs text-zinc-400">Đang quét song song trên các kho truyện lớn...</p>
+        {isFeedFallback && !activeSearchQuery && (
+          <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>Không thể kết nối danh sách trực tuyến — đang hiển thị truyện đề cử sẵn.</span>
+          </div>
+        )}
+
+        {isLoadingFeed || isSearching ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+            {Array.from({ length: 8 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-3.5 animate-pulse space-y-3"
+              >
+                <div className="flex gap-3">
+                  <div className="w-20 h-28 rounded-xl bg-zinc-800 shrink-0" />
+                  <div className="flex-1 space-y-2 py-1">
+                    <div className="h-4 bg-zinc-800 rounded w-5/6" />
+                    <div className="h-3 bg-zinc-800 rounded w-2/3" />
+                    <div className="h-3 bg-zinc-800 rounded w-1/2 mt-3" />
+                  </div>
+                </div>
+                <div className="h-8 bg-zinc-800 rounded-xl w-full" />
+              </div>
+            ))}
           </div>
         ) : searchResults.length === 0 ? (
           <div className="bg-zinc-800/40 border border-zinc-700/60 rounded-2xl p-8 text-center max-w-md mx-auto my-8">
@@ -404,66 +526,110 @@ export const CrawlView: React.FC<CrawlViewProps> = ({ onStoryCrawled }) => {
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-            {searchResults.map((item) => (
-              <div
-                key={item.id}
-                className="bg-zinc-800/50 hover:bg-zinc-800 border border-zinc-700/50 hover:border-amber-500/40 rounded-2xl p-3.5 flex flex-col justify-between transition-all duration-200 group"
-              >
-                <div>
-                  <div className="flex gap-3 mb-3">
-                    <div className="w-20 h-28 rounded-xl overflow-hidden bg-zinc-900 border border-zinc-700/80 shrink-0 relative">
-                      {item.coverUrl ? (
-                        <img
-                          src={item.coverUrl}
-                          alt={item.title}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                          loading="lazy"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center p-2 text-center text-[10px] text-zinc-400">
-                          {item.title}
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+              {searchResults.map((item) => (
+                <div
+                  key={item.id}
+                  className="bg-zinc-800/50 hover:bg-zinc-800 border border-zinc-700/50 hover:border-amber-500/40 rounded-2xl p-3.5 flex flex-col justify-between transition-all duration-200 group"
+                >
+                  <div>
+                    <div className="flex gap-3 mb-3">
+                      <div className="relative w-20 h-28 rounded-xl overflow-hidden bg-zinc-900 border border-zinc-700/80 shrink-0">
+                        {item.coverUrl ? (
+                          <img
+                            src={item.coverUrl}
+                            alt={item.title}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            loading="lazy"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center p-2 text-center text-[10px] text-zinc-400">
+                            {item.title}
+                          </div>
+                        )}
+                        {item.tags && item.tags.length > 0 && (
+                          <span className={`absolute top-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shadow ${
+                            item.tags.includes('Hot')
+                              ? 'bg-rose-500 text-white'
+                              : item.tags.includes('Full')
+                              ? 'bg-emerald-500 text-zinc-950'
+                              : 'bg-amber-400 text-zinc-950'
+                          }`}>
+                            {item.tags[0]}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex-1 min-w-0">
+                        <div className="mb-1">
+                          <span className={`inline-block text-[10px] px-2 py-0.5 rounded-md border font-semibold ${getSourceBadgeClass(item.sourceName)}`}>
+                            {item.sourceName}
+                          </span>
                         </div>
-                      )}
+                        <h3 className="font-semibold text-sm text-zinc-100 line-clamp-2 group-hover:text-amber-300 transition-colors">
+                          {item.title}
+                        </h3>
+                        <p className="text-xs text-zinc-400 mt-1 truncate">
+                          {item.author}
+                        </p>
+                        {item.latestChapter && (
+                          <p className="text-[11px] text-amber-400/90 mt-1.5 line-clamp-1 font-medium">
+                            {item.latestChapter}
+                          </p>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex-1 min-w-0">
-                      <div className="mb-1">
-                        <span className={`inline-block text-[10px] px-2 py-0.5 rounded-md border font-semibold ${getSourceBadgeClass(item.sourceName)}`}>
-                          {item.sourceName}
-                        </span>
-                      </div>
-                      <h3 className="font-semibold text-sm text-zinc-100 line-clamp-2 group-hover:text-amber-300 transition-colors">
-                        {item.title}
-                      </h3>
-                      <p className="text-xs text-zinc-400 mt-1 truncate">
-                        {item.author}
+                    {item.description && (
+                      <p className="text-xs text-zinc-400 line-clamp-2 mb-3">
+                        {item.description}
                       </p>
-                      {item.latestChapter && (
-                        <p className="text-[11px] text-amber-400/90 mt-1.5 line-clamp-1 font-medium">
-                          {item.latestChapter}
-                        </p>
-                      )}
-                    </div>
+                    )}
                   </div>
 
-                  {item.description && (
-                    <p className="text-xs text-zinc-400 line-clamp-2 mb-3">
-                      {item.description}
-                    </p>
-                  )}
+                  <button
+                    onClick={() => handleSelectStory(item)}
+                    className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-zinc-700/80 hover:bg-amber-500 hover:text-zinc-950 text-zinc-200 text-xs font-semibold transition-all cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Cào về tủ sách
+                  </button>
                 </div>
+              ))}
+            </div>
 
+            {/* Feed Pagination */}
+            {!activeSearchQuery && !isFeedFallback && (feedPage > 1 || hasNextPage) && (
+              <div className="flex items-center justify-center gap-3 mt-8">
                 <button
-                  onClick={() => handleSelectStory(item)}
-                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-zinc-700/80 hover:bg-amber-500 hover:text-zinc-950 text-zinc-200 text-xs font-semibold transition-all cursor-pointer"
+                  type="button"
+                  disabled={feedPage <= 1 || isLoadingFeed}
+                  onClick={() => {
+                    setFeedPage(p => Math.max(1, p - 1));
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="flex items-center gap-1 px-4 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-200 hover:border-amber-500/40 disabled:opacity-40 text-xs font-semibold transition-all cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  Cào về tủ sách
+                  <ChevronLeft className="w-4 h-4" />
+                  Trang trước
+                </button>
+                <span className="text-xs font-mono text-zinc-400 px-2">Trang {feedPage}</span>
+                <button
+                  type="button"
+                  disabled={!hasNextPage || isLoadingFeed}
+                  onClick={() => {
+                    setFeedPage(p => p + 1);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="flex items-center gap-1 px-4 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-200 hover:border-amber-500/40 disabled:opacity-40 text-xs font-semibold transition-all cursor-pointer"
+                >
+                  Trang sau
+                  <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
-            ))}
-          </div>
+            )}
+          </>
         )}
       </div>
 

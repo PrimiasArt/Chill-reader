@@ -186,6 +186,71 @@ export const POPULAR_RECOMMENDED_STORIES: CrawlSearchResult[] = [
   }
 ];
 
+export type FeedCategory =
+  | 'updated'
+  | 'hot'
+  | 'new'
+  | 'light-novel'
+  | 'di-gioi'
+  | 'full';
+
+export interface FeedCategoryOption {
+  id: FeedCategory;
+  label: string;
+}
+
+export const FEED_CATEGORIES: FeedCategoryOption[] = [
+  { id: 'updated', label: 'Mới cập nhật' },
+  { id: 'hot', label: 'Hot' },
+  { id: 'new', label: 'Truyện mới' },
+  { id: 'light-novel', label: 'Light Novel' },
+  { id: 'di-gioi', label: 'Dị giới' },
+  { id: 'full', label: 'Hoàn thành' }
+];
+
+export interface FeedResponse {
+  type: FeedCategory;
+  page: number;
+  hasNextPage: boolean;
+  results: CrawlSearchResult[];
+  isFallback?: boolean;
+}
+
+/**
+ * Fetch live story feed (updated / hot / new / light-novel / full) via serverless API with offline fallback
+ */
+export async function fetchFeed(type: FeedCategory = 'updated', page = 1): Promise<FeedResponse> {
+  try {
+    const res = await fetch(
+      `${getApiBase()}/api/crawler?action=feed&type=${encodeURIComponent(type)}&page=${Math.max(1, page)}`,
+      { signal: AbortSignal.timeout(10000) }
+    );
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && Array.isArray(data.results) && data.results.length > 0) {
+        return {
+          type,
+          page: Number(data.page) || page,
+          hasNextPage: Boolean(data.hasNextPage),
+          results: data.results,
+          isFallback: false
+        };
+      }
+    }
+  } catch (err) {
+    console.warn(`Lỗi tải feed (${type}, trang ${page}), dùng danh sách đề cử cục bộ:`, err);
+  }
+
+  return {
+    type,
+    page: 1,
+    hasNextPage: false,
+    results: POPULAR_RECOMMENDED_STORIES,
+    isFallback: true
+  };
+}
+
 /**
  * Search stories via multi-source serverless API with local fallback
  */

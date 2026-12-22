@@ -75,4 +75,5 @@ export interface CrawlSearchResult {
   latestChapter?: string;
   sourceUrl: string;
   sourceName: string;
+  tags?: string[];
 }
