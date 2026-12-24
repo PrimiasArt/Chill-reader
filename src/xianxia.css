@@ -1,0 +1,243 @@
+/* ==========================================================================
+   Giao diện Tiên Hiệp "Mặc Ngọc": mực thủy mặc, vàng cổ, ngọc bích, triện son.
+   Đổi màu bằng cách ghi đè biến màu Tailwind nên áp dụng cho mọi màn hình.
+   ========================================================================== */
+
+/* Trang trí chỉ dành cho Tiên Hiệp, ẩn ở giao diện cổ điển */
+.ink-backdrop,
+.xian-only {
+  display: none;
+}
+
+html[data-ui='tienhiep'] {
+  /* zinc -> mực xanh / giấy tuyên */
+  --color-zinc-50: #faf6ea;
+  --color-zinc-100: #f0e9d8;
+  --color-zinc-200: #ddd5c2;
+  --color-zinc-300: #c2beae;
+  --color-zinc-400: #9aa39b;
+  --color-zinc-500: #7a8781;
+  --color-zinc-600: #4d5d5a;
+  --color-zinc-700: #2c3d3d;
+  --color-zinc-800: #1a292b;
+  --color-zinc-900: #101c1f;
+  --color-zinc-950: #0a1215;
+
+  /* amber/yellow -> vàng cổ */
+  --color-amber-100: #f8edcf;
+  --color-amber-200: #f0dcab;
+  --color-amber-300: #e6c987;
+  --color-amber-400: #d9b566;
+  --color-amber-500: #c69c48;
+  --color-amber-600: #a37b32;
+  --color-yellow-300: #f2deaa;
+  --color-yellow-400: #e6c987;
+
+  /* emerald -> ngọc bích */
+  --color-emerald-300: #a3dcc4;
+  --color-emerald-400: #74c3a5;
+  --color-emerald-500: #4aa287;
+  --color-emerald-600: #35806a;
+
+  --ink-peak: #3f6664;
+  --xian-gold: 198, 156, 72;
+  --xian-seal: #a83a2c;
+  --font-xian: 'Charm', 'Lora', Georgia, serif;
+}
+
+html[data-ui='tienhiep'] .xian-only {
+  display: inline-flex;
+}
+
+html[data-ui='tienhiep'] .classic-only {
+  display: none;
+}
+
+html[data-ui='tienhiep'] .xian-title {
+  font-family: var(--font-xian);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.4;
+}
+
+/* Triện son */
+.xian-seal {
+  align-items: center;
+  justify-content: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  flex-shrink: 0;
+  border-radius: 4px 5px 3px 5px;
+  background: var(--xian-seal, #a83a2c);
+  box-shadow: inset 0 0 0 1.5px rgba(250, 240, 215, 0.45);
+  color: #faf0d7;
+  font: 700 0.8rem/1 'Noto Serif CJK SC', 'Songti SC', SimSun, serif;
+  transform: rotate(-3deg);
+}
+
+.xian-realm {
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.125rem 0.625rem;
+  border: 1px solid rgba(116, 195, 165, 0.35);
+  border-radius: 9999px;
+  background: rgba(74, 162, 135, 0.14);
+  color: #a3dcc4;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* --- Tranh nền -------------------------------------------------------- */
+html[data-ui='tienhiep'] .ink-backdrop {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: -10;
+  overflow: hidden;
+  pointer-events: none;
+  background:
+    radial-gradient(90% 55% at 82% 0%, rgba(74, 118, 112, 0.28), transparent 70%),
+    linear-gradient(to bottom, #0f1c20 0%, var(--color-zinc-950) 70%);
+}
+
+.ink-moon {
+  position: absolute;
+  top: 5rem;
+  right: 8%;
+  width: clamp(90px, 13vw, 170px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(circle at 42% 40%, rgba(248, 237, 207, 0.2), rgba(230, 201, 135, 0.07) 68%);
+  box-shadow: 0 0 90px 24px rgba(230, 201, 135, 0.07);
+}
+
+.ink-cranes {
+  position: absolute;
+  top: 8.5rem;
+  right: calc(8% + clamp(60px, 10vw, 140px));
+  width: 92px;
+  color: rgba(240, 233, 216, 0.22);
+}
+
+.ink-mountains {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: min(48vh, 420px);
+}
+
+.ink-mist {
+  position: absolute;
+  left: -25%;
+  width: 150%;
+  height: 150px;
+  background: radial-gradient(50% 50% at 50% 50%, rgba(170, 200, 192, 0.11), transparent);
+  animation: inkDrift 48s ease-in-out infinite alternate;
+}
+
+.ink-mist-a { bottom: 12vh; }
+.ink-mist-b { bottom: 1vh; animation-duration: 66s; animation-direction: alternate-reverse; }
+
+@keyframes inkDrift {
+  from { transform: translate3d(-9%, 0, 0); }
+  to { transform: translate3d(9%, 0, 0); }
+}
+
+/* --- Bề mặt ------------------------------------------------------------ */
+html[data-ui='tienhiep'] .glass-panel {
+  background: rgba(14, 25, 28, 0.82);
+  border-color: rgba(var(--xian-gold), 0.2);
+}
+
+html[data-ui='tienhiep'] .glass-dock {
+  background: rgba(12, 22, 25, 0.93);
+  border-color: rgba(var(--xian-gold), 0.28);
+  box-shadow: 0 18px 36px -12px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(248, 237, 207, 0.07);
+}
+
+html[data-ui='tienhiep'] .book-card-pro {
+  background: linear-gradient(160deg, rgba(26, 41, 43, 0.92), rgba(13, 23, 26, 0.94));
+  border-color: rgba(var(--xian-gold), 0.15);
+}
+
+html[data-ui='tienhiep'] .book-card-pro:hover {
+  border-color: rgba(var(--xian-gold), 0.5);
+}
+
+/* Khung chạm góc kiểu hồi văn */
+html[data-ui='tienhiep'] .xian-frame::before,
+html[data-ui='tienhiep'] .xian-frame::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  width: 34px;
+  height: 34px;
+  pointer-events: none;
+  opacity: 0.6;
+  background: no-repeat center / contain
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 46 46' fill='none' stroke='%23d9b566' stroke-width='1.3'%3E%3Cpath d='M3 45V3h42M8 34V8h26M8 16h8V8M13 21h8v-8'/%3E%3C/svg%3E");
+}
+
+html[data-ui='tienhiep'] .xian-frame::before { top: 7px; left: 7px; }
+html[data-ui='tienhiep'] .xian-frame::after { right: 7px; bottom: 7px; transform: rotate(180deg); }
+
+@media (max-width: 640px) {
+  html[data-ui='tienhiep'] .xian-frame::before,
+  html[data-ui='tienhiep'] .xian-frame::after { width: 22px; height: 22px; }
+  .ink-cranes { display: none; }
+}
+
+/* Bìa cổ thư đóng chỉ cho truyện chưa có ảnh bìa */
+html[data-ui='tienhiep'] .xian-cover {
+  position: relative;
+  border-left: 0;
+  padding-left: 1.35rem;
+  background:
+    repeating-linear-gradient(to bottom, transparent 0 21px, rgba(240, 220, 171, 0.5) 21px 22px) 0 0 / 11px 100% no-repeat,
+    linear-gradient(to right, transparent 11px, rgba(240, 220, 171, 0.5) 11px 12px, transparent 12px),
+    linear-gradient(150deg, #24494c, #142a30 75%);
+}
+
+html[data-ui='tienhiep'] .xian-cover-sm > svg { display: none; }
+
+html[data-ui='tienhiep'] .bookshelf-shelf {
+  background: linear-gradient(to bottom, #3b2620, #1f1310 85%, #120b09);
+  border-top-color: #6b4331;
+}
+
+/* --- Trình đọc ---------------------------------------------------------- */
+.theme-xuan {
+  background-color: #f3ecda;
+  background-image: linear-gradient(to right, rgba(120, 88, 40, 0.07), transparent 12%, transparent 88%, rgba(120, 88, 40, 0.07));
+  color: #2b2a26;
+}
+
+.theme-ink {
+  background-color: #0f1a1d;
+  background-image: linear-gradient(to bottom, #14252a, transparent 60vh);
+  color: #cdc8b8;
+}
+
+.xian-divider {
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  width: 100%;
+  margin-top: 0.9rem;
+  color: #a37b32;
+}
+
+.xian-divider::before,
+.xian-divider::after {
+  content: '';
+  width: min(24%, 110px);
+  height: 1px;
+  background: linear-gradient(to right, transparent, currentColor);
+}
+
+.xian-divider::after { transform: scaleX(-1); }
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-mist { animation: none; }
+}

@@ -1,4 +1,4 @@
-export type ReaderTheme = 'sepia' | 'dark' | 'amoled' | 'light' | 'paper';
+export type ReaderTheme = 'sepia' | 'dark' | 'amoled' | 'light' | 'paper' | 'xuan' | 'ink';
 export type FontFamily = 'serif' | 'sans' | 'lora' | 'merriweather';
 export type ReaderMode = 'scroll' | 'paged';
 export type StorySource = 'local_txt' | 'local_epub' | 'local_pdf' | 'crawler' | 'local_comic' | 'ocr';

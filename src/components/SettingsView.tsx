@@ -36,6 +36,7 @@ import { appUpdater, type UpdateState } from '../services/appUpdater';
 import { geminiSummaryService } from '../services/ai/geminiSummary';
 import { Bot, ExternalLink, RotateCw } from 'lucide-react';
 import { UpdateModal } from './UpdateModal';
+import { getUiTheme, setUiTheme, type UiTheme } from '../services/uiTheme';
 import type { ReaderSettings, TTSSettings } from '../types';
 
 interface SettingsViewProps {
@@ -53,6 +54,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateTtsSettings,
   onLibraryReload
 }) => {
+  const [uiTheme, setUiThemeState] = useState<UiTheme>(getUiTheme);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Cloud Sync state
@@ -867,13 +869,13 @@ create policy "Allow all personal operations on chapters" on user_chapters for a
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="font-semibold text-sm text-zinc-100">Giao diện đọc mặc định</h3>
+                <h3 className="font-semibold text-sm text-zinc-100">Giao diện & trang đọc</h3>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700 font-medium capitalize">
                   {readerSettings.theme} • {readerSettings.fontFamily}
                 </span>
               </div>
               <p className="text-xs text-zinc-400 mt-0.5 truncate">
-                Tùy chỉnh màu nền Sepia, Dark, AMOLED và phông chữ đọc tiểu thuyết
+                Phong cách ứng dụng, màu nền trang đọc và phông chữ
               </p>
             </div>
           </div>
@@ -885,6 +887,23 @@ create policy "Allow all personal operations on chapters" on user_chapters for a
         {openSections.appearance && (
           <div className="p-5 pt-0 border-t border-zinc-800/80 space-y-4 animate-in fade-in duration-200">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="ui-theme" className="text-xs text-zinc-400 block mb-1">Phong cách ứng dụng</label>
+                <select
+                  id="ui-theme"
+                  value={uiTheme}
+                  onChange={(e) => {
+                    const next = e.target.value as UiTheme;
+                    setUiTheme(next);
+                    setUiThemeState(next);
+                  }}
+                  className="w-full bg-zinc-800 border border-zinc-700 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
+                >
+                  <option value="tienhiep">Tiên Hiệp (Thủy mặc, vàng cổ, ngọc bích)</option>
+                  <option value="classic">Cổ điển (Xám đen, hổ phách)</option>
+                </select>
+              </div>
+
               <div>
                 <label className="text-xs text-zinc-400 block mb-1">Màu nền ưa thích</label>
                 <select
@@ -892,6 +911,8 @@ create policy "Allow all personal operations on chapters" on user_chapters for a
                   onChange={(e) => onUpdateReaderSettings({ theme: e.target.value as any })}
                   className="w-full bg-zinc-800 border border-zinc-700 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
                 >
+                  <option value="xuan">Giấy Tuyên (Mực trên giấy cổ)</option>
+                  <option value="ink">Thủy Mặc (Đêm mực xanh)</option>
                   <option value="sepia">Vàng giấy Sepia (Bảo vệ mắt)</option>
                   <option value="dark">Ban đêm Dark (Dịu nhẹ)</option>
                   <option value="amoled">OLED Đen kịt (Tiết kiệm pin)</option>

@@ -673,6 +673,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       case 'dark': return 'theme-dark';
       case 'amoled': return 'theme-amoled';
       case 'paper': return 'theme-paper';
+      case 'xuan': return 'theme-xuan';
+      case 'ink': return 'theme-ink';
       case 'light':
       default: return 'theme-light';
     }
@@ -1039,7 +1041,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   handleSentenceClick(0);
                 }
               }}
-              className={`text-xl sm:text-2xl font-bold tracking-tight mb-2 inline-block px-2 py-0.5 rounded-lg transition-colors cursor-pointer ${
+              className={`xian-title text-xl sm:text-2xl font-bold tracking-tight mb-2 inline-block px-2 py-0.5 rounded-lg transition-colors cursor-pointer ${
                 !isComicChapter && ttsState !== 'idle' && activeSentenceIndex === 0
                   ? 'tts-highlight'
                   : 'hover:bg-amber-500/10'
@@ -1050,6 +1052,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             <p className="text-xs opacity-60">
               {story.title} • {story.author}
             </p>
+            <div className="xian-only xian-divider" aria-hidden="true">❖</div>
           </div>
 
           {/* Comic Viewer OR Text Sentences - Continuous Whole Chapter */}
@@ -1287,7 +1290,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           {/* Theme Palette */}
           <div>
             <label className="text-[11px] text-zinc-400 font-medium block mb-2">Màu nền</label>
-            <div className="grid grid-cols-4 gap-2">
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                onClick={() => onUpdateSettings({ theme: 'xuan' })}
+                className={`py-2 rounded-xl border text-xs font-medium bg-[#f3ecda] text-[#2b2a26] transition-all ${
+                  settings.theme === 'xuan' ? 'ring-2 ring-amber-500 font-bold' : 'border-zinc-700'
+                }`}
+              >
+                Giấy Tuyên
+              </button>
+              <button
+                onClick={() => onUpdateSettings({ theme: 'ink' })}
+                className={`py-2 rounded-xl border text-xs font-medium bg-[#0f1a1d] text-[#cdc8b8] transition-all ${
+                  settings.theme === 'ink' ? 'ring-2 ring-amber-500 font-bold' : 'border-zinc-700'
+                }`}
+              >
+                Thủy Mặc
+              </button>
               <button
                 onClick={() => onUpdateSettings({ theme: 'sepia' })}
                 className={`py-2 rounded-xl border text-xs font-medium bg-[#f4ecd8] text-[#5b4636] transition-all ${

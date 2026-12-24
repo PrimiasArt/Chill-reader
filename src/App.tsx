@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import { Sparkles, Loader2 } from 'lucide-react';
 import { Header } from './components/Header';
 import { BottomNav } from './components/BottomNav';
+import { InkBackdrop } from './components/InkBackdrop';
 import { LibraryView } from './components/LibraryView';
 import { TTSPlayerBar } from './components/TTSPlayerBar';
 
@@ -595,7 +596,7 @@ export const App: React.FC = () => {
   const currentChapter = activeStoryChapters.find(c => c.chapterNumber === currentChapterNumber) || activeStoryChapters[0];
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans selection:bg-amber-500/30 selection:text-amber-200">
+    <div className="isolate min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans selection:bg-amber-500/30 selection:text-amber-200">
       {/* If reading a story, show ReaderView, otherwise show Main App with Header */}
       {activeStory ? (
         <Suspense fallback={
@@ -624,6 +625,7 @@ export const App: React.FC = () => {
         </Suspense>
       ) : (
         <>
+          <InkBackdrop />
           <Header
             currentTab={currentTab}
             onSelectTab={setCurrentTab}

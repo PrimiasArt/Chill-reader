@@ -30,6 +30,7 @@ import { vaultService } from '../services/backup/vaultService';
 import { ReadingStatsModal } from './ReadingStatsModal';
 import { StoryIntegrityModal } from './StoryIntegrityModal';
 import { fetchFeed, type FeedCategory } from '../services/crawler';
+import { getReadingRealm } from '../services/uiTheme';
 import type { Story, CrawlSearchResult } from '../types';
 
 interface LibraryViewProps {
@@ -188,7 +189,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
         <div>
           <h1 className="text-2xl font-bold text-zinc-100 flex flex-wrap items-center gap-2">
-            Tủ sách của bạn
+            <span className="xian-title">Tủ sách của bạn</span>
             <span className="text-xs px-2.5 py-0.5 rounded-full bg-zinc-800 text-zinc-400 font-normal">
               {stories.length} cuốn
             </span>
@@ -262,7 +263,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
       {/* Cinematic Hero: Continue Reading (Shown when not searching and on "all" tab) */}
       {continueReadingStory && !searchQuery && filterTab === 'all' && (
-        <div className="mb-8 relative rounded-3xl overflow-hidden glass-panel border border-white/10 shadow-2xl p-5 sm:p-6 group">
+        <div className="xian-frame mb-8 relative rounded-3xl overflow-hidden glass-panel border border-white/10 shadow-2xl p-5 sm:p-6 group">
           {/* Subtle Blurred Background Cover Ambient Glow */}
           {continueReadingStory.coverUrl && (
             <div 
@@ -284,7 +285,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   className="w-full h-full object-cover"
                 />
               ) : (
-                <div className="w-full h-full p-3 flex flex-col justify-between bg-zinc-900 border-l-4 border-amber-500">
+                <div className="xian-cover w-full h-full p-3 flex flex-col justify-between bg-zinc-900 border-l-4 border-amber-500">
                   <Sparkles className="w-5 h-5 text-amber-400" />
                   <span className="font-serif font-bold text-xs text-zinc-100 line-clamp-3">
                     {continueReadingStory.title}
@@ -304,13 +305,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30 flex items-center gap-1">
                     <Sparkles className="w-3 h-3 text-amber-400" /> Tiếp tục đọc
                   </span>
+                  <span className="xian-only xian-realm" title="Cảnh giới theo tiến độ đọc truyện này">
+                    Cảnh giới: {getReadingRealm(continueReadingStory.currentProgressPercent)}
+                  </span>
                   <span className="text-xs text-zinc-400">
                     Chương {continueReadingStory.currentChapterNumber || 1} / {continueReadingStory.totalChapters}
                     {continueReadingStory.currentSentenceIndex > 0 ? ` • Câu ${continueReadingStory.currentSentenceIndex + 1}` : ''}
                   </span>
                 </div>
 
-                <h2 className="text-lg sm:text-2xl font-bold text-zinc-100 line-clamp-2 leading-snug group-hover:text-amber-300 transition-colors">
+                <h2 className="xian-title text-lg sm:text-2xl font-bold text-zinc-100 line-clamp-2 leading-snug group-hover:text-amber-300 transition-colors">
                   {continueReadingStory.title}
                 </h2>
                 <p className="text-xs sm:text-sm text-zinc-400 mt-1">
@@ -510,7 +514,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       className="w-full h-full object-cover select-none"
                     />
                   ) : (
-                    <div className="w-full h-full p-3 flex flex-col justify-between bg-gradient-to-br from-zinc-800 via-zinc-900 to-black border-l-4 border-amber-600/60">
+                    <div className="xian-cover w-full h-full p-3 flex flex-col justify-between bg-gradient-to-br from-zinc-800 via-zinc-900 to-black border-l-4 border-amber-600/60">
                       <div>
                         <Sparkles className="w-4 h-4 text-amber-400/80 mb-2" />
                         <h4 className="font-serif font-bold text-xs sm:text-sm text-zinc-100 line-clamp-3 leading-tight tracking-tight">
@@ -595,7 +599,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         className="w-full h-full object-cover"
                       />
                     ) : (
-                      <div className="p-2 text-center">
+                      <div className="xian-cover xian-cover-sm w-full h-full flex flex-col justify-center p-2 text-center">
                         <Sparkles className="w-5 h-5 text-amber-400/60 mx-auto mb-1" />
                         <span className="text-[10px] font-bold text-zinc-300 line-clamp-3 leading-tight">
                           {story.title}

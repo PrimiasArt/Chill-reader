@@ -36,10 +36,11 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
           <div>
             <div className="flex items-center gap-1.5">
-              <span className="font-extrabold text-lg tracking-tight bg-gradient-to-r from-zinc-100 via-amber-100 to-amber-400 bg-clip-text text-transparent">
+              <span className="xian-title font-extrabold text-lg tracking-tight bg-gradient-to-r from-zinc-100 via-amber-100 to-amber-400 bg-clip-text text-transparent">
                 Chill Reader
               </span>
-              <span className="text-[9px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              <span className="xian-only xian-seal" aria-hidden="true">仙</span>
+              <span className="classic-only text-[9px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 PRO
               </span>
             </div>
