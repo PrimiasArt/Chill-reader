@@ -1,8 +1,8 @@
 {
-  "versionName": "1.0.55",
-  "versionCode": 155,
-  "buildTime": "2026-12-22T16:45:00Z",
-  "downloadUrl": "https://github.com/PrimiasArt/Chill-reader/releases/download/v1.0.55/ChillReader-v1.0.55.apk",
+  "versionName": "1.0.56",
+  "versionCode": 156,
+  "buildTime": "2026-12-24T16:53:56Z",
+  "downloadUrl": "https://github.com/PrimiasArt/Chill-reader/releases/download/v1.0.56/ChillReader-v1.0.56.apk",
   "commit": "HEAD",
-  "releaseNotes": "Bản cập nhật Feed Trực Tuyến & Light Novel v1.0.55:\n• Feed trực tuyến trong mục Khám phá: Danh sách truyện Mới cập nhật, Hot, Truyện mới, Light Novel, Dị giới và Hoàn thành lấy trực tiếp từ WeTruyen kèm phân trang (Trang trước / Trang sau), nút làm mới và nhãn trạng thái (Hot / Full / Mới).\n• Kệ 'Truyện mới & Cập nhật' ngay trên Trang chủ (Tủ sách): Chuyển nhanh giữa các tab Mới cập nhật / Hot / Truyện mới / Light Novel dạng cuộn ngang mượt mà.\n• Giữ nguyên toàn bộ cải tiến v1.0.54: Audio nền WAV WakeLock không tắt khi khóa màn hình, đa nguồn cào truyện chuẩn và kiểm tra chương thiếu."
+  "releaseNotes": "Bản nâng cấp Giao diện Tiên Hiệp 'Mặc Ngọc' v1.0.56:\n• Giao diện mới phong cách thủy mặc: nền mực xanh, vàng cổ, ngọc bích, tranh núi non, trăng và sương trôi.\n• Tiêu đề thư pháp, triện son, hoa văn góc và bìa cổ thư đóng chỉ cho truyện chưa có ảnh bìa.\n• Cảnh giới theo tiến độ đọc: từ Luyện Khí, Trúc Cơ, Kim Đan đến Phi Thăng.\n• Hai màu nền trang đọc mới: Giấy Tuyên và Thủy Mặc.\n• Muốn dùng giao diện cũ: Cài đặt → Giao diện & trang đọc → Phong cách ứng dụng → Cổ điển."
 }

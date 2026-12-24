@@ -2,7 +2,7 @@
 
 > Tài liệu gom toàn bộ ngữ cảnh kỹ thuật của dự án **Chill Reader**: mục tiêu, kiến trúc, cấu trúc mã nguồn, API, cơ chế TTS chạy nền Android, đồng bộ đa thiết bị, quy trình build/test/release và lịch sử phiên bản. Dùng làm "bộ nhớ" đầy đủ khi tiếp tục phát triển hoặc bàn giao phiên làm việc mới (cho người hoặc AI).
 > - **Cập nhật lần cuối**: `2026-12-24`
-> - **Phiên bản hiện tại**: `v1.0.55` (`versionCode: 155`)
+> - **Phiên bản hiện tại**: `v1.0.56` (`versionCode: 156`)
 > - **Commit cơ sở**: `d8aa31e`
 > - **Production Web & API (Vercel)**: `https://chill-reader.vercel.app`
 
@@ -202,6 +202,7 @@ npm run cap:open     # Mở dự án Android trong Android Studio
 
 | Phiên bản | Commit | Thay đổi chính |
 | :--- | :--- | :--- |
+| **v1.0.56** | `92b75a3` | Giao diện Tiên Hiệp "Mặc Ngọc" (`src/xianxia.css`, `InkBackdrop.tsx`, `uiTheme.ts`), cảnh giới theo tiến độ đọc, nền đọc Giấy Tuyên & Thủy Mặc, tùy chọn về giao diện Cổ điển |
 | **v1.0.55** | `d8aa31e` | Feed trực tuyến (`updated`, `hot`, `new`, `light-novel`, `di-gioi`, `full`) qua `/api/crawler?action=feed`, tab Khám phá phân trang, dải feed trên Trang chủ |
 | **v1.0.54** | `b680313` | Sửa lỗi dừng audio khi tắt màn hình Android bằng pre-load bridge, phát WAV qua `MediaPlayer` + `WakeLock`, hàng đợi chương tự chạy trong Java |
 | **v1.0.53** | `04b0762` | Crawler đa nguồn chuẩn, kiểm tra & vá chương thiếu (`StoryIntegrityModal`), đọc tên chương khi nghe, đồng bộ tức thì web ↔ app |
