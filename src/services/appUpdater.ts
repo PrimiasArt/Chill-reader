@@ -215,6 +215,7 @@ class AppUpdaterService {
   }
 
   public async startUpdate(downloadUrl?: string) {
+    if (this.state.isDownloading) return;
     const targetUrl = downloadUrl || this.state.updateAvailable?.latestVersion?.downloadUrl || FALLBACK_DOWNLOAD_URL;
     
     this.state.isDownloading = true;

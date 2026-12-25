@@ -25,14 +25,20 @@ import com.getcapacitor.BridgeActivity;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.Enumeration;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -46,6 +52,7 @@ public class MainActivity extends BridgeActivity {
     private TextToSpeech sampleTts;
     private boolean isSampleTtsReady = false;
     private long lastBackPressTime = 0;
+    private final AtomicBoolean isUpdateDownloading = new AtomicBoolean(false);
 
     public static MainActivity getInstance() {
         return sInstance;
@@ -849,7 +856,10 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void downloadAndInstallApk(final String downloadUrl) {
+            // Only one download at a time; the running one keeps reporting progress
+            if (!isUpdateDownloading.compareAndSet(false, true)) return;
             new Thread(() -> {
+                File partialFile = null;
                 InputStream input = null;
                 FileOutputStream output = null;
                 HttpURLConnection connection = null;
@@ -877,15 +887,23 @@ public class MainActivity extends BridgeActivity {
                         connection.connect();
                     }
 
+                    responseCode = connection.getResponseCode();
+                    if (responseCode == HttpURLConnection.HTTP_NOT_FOUND) {
+                        throw new IOException("Bản cập nhật đang được chuẩn bị, vui lòng thử lại sau vài phút.");
+                    }
+                    if (responseCode != HttpURLConnection.HTTP_OK) {
+                        throw new IOException("Máy chủ tải về báo lỗi HTTP " + responseCode + ".");
+                    }
+
                     int fileLength = connection.getContentLength();
                     input = connection.getInputStream();
 
                     File cacheDir = getExternalCacheDir();
                     if (cacheDir == null) cacheDir = getCacheDir();
-                    final File apkFile = new File(cacheDir, "ChillReader-update.apk");
-                    if (apkFile.exists()) {
-                        apkFile.delete();
-                    }
+                    deleteOldUpdateApks(cacheDir);
+                    // Unique name: never overwrite a file the system installer may still be reading
+                    final File apkFile = new File(cacheDir, "ChillReader-update-" + System.currentTimeMillis() + ".apk");
+                    partialFile = apkFile;
                     output = new FileOutputStream(apkFile);
 
                     byte[] data = new byte[8192];
@@ -916,6 +934,12 @@ public class MainActivity extends BridgeActivity {
                     input.close();
                     input = null;
 
+                    if (fileLength > 0 && total != fileLength) {
+                        throw new IOException("File tải về chưa đủ dung lượng, vui lòng thử lại.");
+                    }
+                    verifyUpdateApk(apkFile);
+                    partialFile = null;
+
                     runOnUiThread(() -> {
                         sendWebViewCommand("window.appUpdater && window.appUpdater.onDownloadComplete && window.appUpdater.onDownloadComplete()");
                         promptInstallApk(apkFile);
@@ -923,9 +947,9 @@ public class MainActivity extends BridgeActivity {
 
                 } catch (Exception e) {
                     e.printStackTrace();
-                    final String errMsg = e.getMessage() != null ? e.getMessage().replace("'", "\\'") : "Lỗi khi tải file cập nhật";
+                    final String errMsg = JSONObject.quote(e.getMessage() != null ? e.getMessage() : "Lỗi khi tải file cập nhật");
                     runOnUiThread(() -> {
-                        sendWebViewCommand("window.appUpdater && window.appUpdater.onDownloadError && window.appUpdater.onDownloadError('" + errMsg + "')");
+                        sendWebViewCommand("window.appUpdater && window.appUpdater.onDownloadError && window.appUpdater.onDownloadError(" + errMsg + ")");
                     });
                 } finally {
                     try {
@@ -933,9 +957,60 @@ public class MainActivity extends BridgeActivity {
                         if (input != null) input.close();
                         if (connection != null) connection.disconnect();
                     } catch (Exception ignored) {}
+                    if (partialFile != null) partialFile.delete();
+                    isUpdateDownloading.set(false);
                 }
             }).start();
         }
+    }
+
+    /** Removes leftover update files, keeping recent ones an open installer may still need. */
+    private static void deleteOldUpdateApks(File dir) {
+        File[] files = dir.listFiles((d, name) -> name.startsWith("ChillReader-update") && name.endsWith(".apk"));
+        if (files == null) return;
+        long cutoff = System.currentTimeMillis() - 60 * 60 * 1000L;
+        for (File f : files) {
+            if (f.lastModified() < cutoff) f.delete();
+        }
+    }
+
+    /** Throws with a user-facing message if the downloaded APK is corrupt or cannot update this app. */
+    private void verifyUpdateApk(File apkFile) throws IOException {
+        final String corrupt = "File cập nhật bị lỗi khi tải, vui lòng thử lại.";
+        try (ZipFile zip = new ZipFile(apkFile)) {
+            byte[] buffer = new byte[8192];
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                CRC32 crc = new CRC32();
+                try (InputStream in = zip.getInputStream(entry)) {
+                    int n;
+                    while ((n = in.read(buffer)) != -1) crc.update(buffer, 0, n);
+                }
+                if (entry.getCrc() != -1 && entry.getCrc() != crc.getValue()) throw new IOException(corrupt);
+            }
+        } catch (Exception e) {
+            throw new IOException(corrupt, e);
+        }
+
+        PackageInfo apkInfo = getPackageManager().getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+        if (apkInfo == null || !getPackageName().equals(apkInfo.packageName)) {
+            throw new IOException(corrupt);
+        }
+        PackageInfo installed;
+        try {
+            installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+        } catch (Exception e) {
+            return;
+        }
+        if (readVersionCode(apkInfo) < readVersionCode(installed)) {
+            throw new IOException("File tải về cũ hơn phiên bản đang cài.");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static long readVersionCode(PackageInfo info) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? info.getLongVersionCode() : info.versionCode;
     }
 
     private void promptInstallApk(File apkFile) {
